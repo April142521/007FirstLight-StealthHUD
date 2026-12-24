@@ -1,0 +1,82 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index bc095fb..e14ea76 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -40,6 +40,7 @@ set(MODS
+         Editor
+         DebugMod
+         DiscordRichPresence
++        StealthHUD
+ )
+ 
+ foreach (MOD IN LISTS MODS)
+diff --git a/ZKntSdk/Include/Glacier/ZKntCampaign.hpp b/ZKntSdk/Include/Glacier/ZKntCampaign.hpp
+index 6fab6b7..4cd8a02 100644
+--- a/ZKntSdk/Include/Glacier/ZKntCampaign.hpp
++++ b/ZKntSdk/Include/Glacier/ZKntCampaign.hpp
+@@ -27,29 +27,35 @@ class ZCheckpointEntity : public ZSpatialEntity {
+     ZResourcePtr m_pGizmo;                                 // 0xDC
+ };
+ 
+-class ZKntCheckpointEntity : public ZCheckpointEntity, public IBoolValue, public IValueChanged {
++class ZKntCheckpointEntity : public ZCheckpointEntity, public IBoolValue, public ITEntityRefValue<ZKntCheckpointEntity>, public IValueChanged {
+   public:
+-    ZString m_name;                                             // 0xF8
+-    TArray<TEntityRef<ZKntCheckpointEntity>> m_nextCheckpoints; // 0x108
+-    TInterfaceRef<IBoolValue> m_activationCondition;            // 0x120
+-    TInterfaceRef<IBoolValue> m_condition;                      // 0x130
+-    TEntityRef<ZKntPlayerLoadoutEntity> m_playerLoadout;        // 0x140
+-    TEntityRef<ZKntSpawnpointEntity> m_defaultSpawnpoint;       // 0x158
+-    EKntCheckpointType m_type;                                  // 0x170
+-    EKntCheckpointStateType m_state;                            // 0x174
+-    ZString m_rawTitle;                                         // 0x178
+-    TResourcePtr<ZTextLine> m_pTitle;                           // 0x188
+-    ZString m_rawDescription;                                   // 0x190
+-    TResourcePtr<ZTextLine> m_pDescription;                     // 0x1A0
+-    ZRuntimeResourceID m_pImage;                                // 0x1A8
+-    TArray<ZString> m_neededRootResources;                      // 0x1B0
+-    bool m_isDevCheckpoint;                                     // 0x1C8
+-    bool m_waitForUnloadsBeforeLoading;                         // 0x1C9
+-    bool m_allowAdvanceCheckpointBeforeReady;                   // 0x1CA
+-    bool m_resetPlayerSkillsState;                              // 0x1CB
+-    bool m_resetPlayerInvisibilityToNPCs;                       // 0x1CC
++    ZString m_name;                                             // 0x100
++    TArray<TEntityRef<ZKntCheckpointEntity>> m_nextCheckpoints; // 0x110
++    TInterfaceRef<IBoolValue> m_activationCondition;            // 0x128
++    TInterfaceRef<IBoolValue> m_condition;                      // 0x138
++    TEntityRef<ZKntPlayerLoadoutEntity> m_playerLoadout;        // 0x148
++    TEntityRef<ZKntSpawnpointEntity> m_defaultSpawnpoint;       // 0x160
++    EKntCheckpointType m_type;                                  // 0x178
++    EKntCheckpointStateType m_state;                            // 0x17C
++    ZString m_rawTitle;                                         // 0x180
++    TResourcePtr<ZTextLine> m_pTitle;                           // 0x190
++    ZString m_rawDescription;                                   // 0x198
++    TResourcePtr<ZTextLine> m_pDescription;                     // 0x1A8
++    ZRuntimeResourceID m_pImage;                                // 0x1B0
++    TArray<ZString> m_neededRootResources;                      // 0x1B8
++    bool m_isDevCheckpoint;                                     // 0x1D0
++    bool m_waitForUnloadsBeforeLoading;                         // 0x1D1
++    bool m_allowAdvanceCheckpointBeforeReady;                   // 0x1D2
++    bool m_resetPlayerSkillsState;                              // 0x1D3
++    bool m_resetPlayerInvisibilityToNPCs;                       // 0x1D4
+ };
+ 
++static_assert(offsetof(ZKntCheckpointEntity, m_name) == 0x100);
++static_assert(offsetof(ZKntCheckpointEntity, m_type) == 0x178);
++static_assert(offsetof(ZKntCheckpointEntity, m_rawTitle) == 0x180);
++static_assert(offsetof(ZKntCheckpointEntity, m_pTitle) == 0x190);
++static_assert(offsetof(ZKntCheckpointEntity, m_isDevCheckpoint) == 0x1D0);
++
+ class ZKntCampaignMissionEntity : public ZEntityImpl, public IGadgetCollectionProvider {
+   public:
+     // bool IsActive;                                             // 0x0
+@@ -106,5 +112,8 @@ struct SKntMissionData {
+     ZGuid m_Id;             // 0x00
+     PAD(0x28);              // 0x10
+     EKntMissionType m_Type; // 0x38
+-    PAD(0x164);             // 0x3C
++    PAD(0x1AC);             // 0x3C
+ };
++
++static_assert(offsetof(SKntMissionData, m_Type) == 0x38);
++static_assert(sizeof(SKntMissionData) == 0x1E8);
