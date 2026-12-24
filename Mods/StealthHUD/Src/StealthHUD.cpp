@@ -381,6 +381,22 @@ namespace {
         return false;
     }
 
+    bool TryGetPlayerFeetPosition(SVector3& p_OutPos) {
+        if (SDK()->Globals()->LocalPlayerData && SDK()->Globals()->LocalPlayerData->m_pCharacterImpl) {
+            auto s_Char = SDK()->Globals()->LocalPlayerData->m_pCharacterImpl->m_pCharacter;
+            if (s_Char && SafeReadSpatialPos(s_Char.m_pInterfaceRef, &p_OutPos)) {
+                return true;
+            }
+        }
+        if (auto* s_Cam = SDK()->Functions()->GetCurrentCamera->Call()) {
+            if (SafeReadSpatialPos(s_Cam, &p_OutPos)) {
+                p_OutPos.z -= 1.55f;
+                return true;
+            }
+        }
+        return false;
+    }
+
     float Distance3D(const SVector3& a, const SVector3& b) {
         const float dx = a.x - b.x;
         const float dy = a.y - b.y;
@@ -391,7 +407,9 @@ namespace {
 
 StealthHUD::StealthHUD()
     : m_ToggleHudAction("ToggleStealthHud")
-    , m_ToggleRadarAction("ToggleCollectibleRadar") {
+    , m_ToggleRadarAction("ToggleCollectibleRadar")
+    , m_ToggleGuidePathAction("ToggleGuidePath")
+    , m_CycleGuideTargetAction("CycleGuideTarget") {
     m_Probes = {
         {
             .m_Label = "Alerted State",
@@ -516,8 +534,10 @@ void StealthHUD::Init() {
     SDK()->Hooks()->ZLevelManager_SetStatePlaying->AddDetour(this, &StealthHUD::OnLevelSetStatePlaying);
     SDK()->Hooks()->ZEntitySceneContext_LoadDynamicBrick->AddDetour(this, &StealthHUD::OnLoadDynamicBrick);
     SDK()->Hooks()->ZEntitySceneContext_UnloadDynamicBrick->AddDetour(this, &StealthHUD::OnUnloadDynamicBrick);
+    SDK()->Hooks()->ZPathfinder_AddLoadedNavMesh->AddDetour(this, &StealthHUD::OnAddLoadedNavMesh);
+    SDK()->Hooks()->ZPathfinder_RemoveLoadedNavMesh->AddDetour(this, &StealthHUD::OnRemoveLoadedNavMesh);
 
-    Logger::Info("[StealthHUD] Initialized (Stealth Indicator + Collectible Radar).");
+    Logger::Info("[StealthHUD] Initialized (Stealth Indicator + Collectible Radar + 3D GPS Guide).");
 }
 
 void StealthHUD::OnEngineInitialized() {
@@ -529,14 +549,17 @@ void StealthHUD::OnEngineInitialized() {
 
     const char* s_Bindings = "StealthHUDInput={"
                              "ToggleStealthHud=tap(kb,f7);"
-                             "ToggleCollectibleRadar=tap(kb,f6);};";
+                             "ToggleCollectibleRadar=tap(kb,f6);"
+                             "ToggleGuidePath=tap(kb,f8);"
+                             "CycleGuideTarget=tap(kb,f9);};";
 
     if (auto* s_InputContext = SDK()->Functions()->GetGlobalInputContext->Call()) {
         SDK()->Functions()->AddBindings->Call(s_Bindings, s_InputContext);
     }
 
     m_CollectiblesDirty = true;
-    Logger::Info("[StealthHUD] Engine initialized (F7: Stealth HUD, F6: Collectible Radar).");
+    m_NavGraphDirty = true;
+    Logger::Info("[StealthHUD] Engine initialized (F6: Radar, F7: Stealth HUD, F8: 3D GPS Guide, F9: Next Target).");
 }
 
 void StealthHUD::LoadSettings() {
@@ -573,6 +596,12 @@ void StealthHUD::LoadSettings() {
     m_FilterPostcards = GetSettingBool("radar", "filter_postcards", true);
     m_FilterLegacy = GetSettingBool("radar", "filter_legacy", true);
     m_FilterOther = GetSettingBool("radar", "filter_other", true);
+
+    m_GuidePathEnabled = GetSettingBool("guide", "enabled", false);
+    m_GuidePathThroughWall = GetSettingBool("guide", "through_wall", true);
+    m_GuidePathAnimatedArrows = GetSettingBool("guide", "animated_arrows", true);
+    m_GuidePathAvoidObstacles = GetSettingBool("guide", "avoid_obstacles", true);
+    m_GuidePathOpacity = static_cast<float>(std::clamp(GetSettingDouble("guide", "opacity", 0.85), 0.2, 1.0));
 }
 
 void StealthHUD::SaveSettings() {
@@ -609,6 +638,12 @@ void StealthHUD::SaveSettings() {
     SetSettingBool("radar", "filter_postcards", m_FilterPostcards);
     SetSettingBool("radar", "filter_legacy", m_FilterLegacy);
     SetSettingBool("radar", "filter_other", m_FilterOther);
+
+    SetSettingBool("guide", "enabled", m_GuidePathEnabled);
+    SetSettingBool("guide", "through_wall", m_GuidePathThroughWall);
+    SetSettingBool("guide", "animated_arrows", m_GuidePathAnimatedArrows);
+    SetSettingBool("guide", "avoid_obstacles", m_GuidePathAvoidObstacles);
+    SetSettingDouble("guide", "opacity", m_GuidePathOpacity);
 }
 
 void StealthHUD::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
@@ -627,6 +662,24 @@ void StealthHUD::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
             m_RadarEnabled = !m_RadarEnabled;
             SaveSettings();
             Logger::Info("[StealthHUD] Collectible radar {}.", m_RadarEnabled ? "enabled" : "hidden");
+        }
+
+        if (m_ToggleGuidePathAction.Digital()) {
+            m_GuidePathEnabled = !m_GuidePathEnabled;
+            m_PathUpdateAccumSec = 10.0;
+            m_PollAccumulatorSec = 1.0;
+            SaveSettings();
+            Logger::Info("[StealthHUD] 3D GPS guide path {}.", m_GuidePathEnabled ? "enabled" : "hidden");
+        }
+
+        if (m_CycleGuideTargetAction.Digital()) {
+            if (!m_GuidePathEnabled) {
+                m_GuidePathEnabled = true;
+                SaveSettings();
+            }
+            m_RequestCycleGuideTarget.store(true, std::memory_order_release);
+            m_PathUpdateAccumSec = 10.0;
+            m_PollAccumulatorSec = 1.0;
         }
     }
 
@@ -654,6 +707,22 @@ void StealthHUD::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
         m_CollectiblesDirty = true;
         m_CollectibleRescanCooldownSec = 0.0;
         m_LastLoggedCollectibleCount = static_cast<size_t>(-1);
+    }
+
+    if (m_RequestNavRebuild.exchange(false, std::memory_order_acq_rel)) {
+        m_NavGraphDirty = true;
+        m_NavRebuildCooldownSec = 0.0;
+        m_PathUpdateAccumSec = 10.0;
+    }
+
+    if (m_RequestPathRecalc.exchange(false, std::memory_order_acq_rel)) {
+        m_PathUpdateAccumSec = 10.0;
+        m_PollAccumulatorSec = 1.0;
+    }
+
+    if (m_RequestCycleGuideTarget.load(std::memory_order_acquire)) {
+        m_PathUpdateAccumSec = 10.0;
+        m_PollAccumulatorSec = 1.0;
     }
 
     if (m_RequestSceneScan.exchange(false, std::memory_order_acq_rel)) {
@@ -689,11 +758,25 @@ void StealthHUD::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
     if (m_CollectibleRescanCooldownSec > 0.0) {
         m_CollectibleRescanCooldownSec = std::max(0.0, m_CollectibleRescanCooldownSec - s_RealDt);
     }
+    if (m_NavRebuildCooldownSec > 0.0) {
+        m_NavRebuildCooldownSec = std::max(0.0, m_NavRebuildCooldownSec - s_RealDt);
+    }
 
     if (m_CollectiblesDirty && m_CollectibleRescanCooldownSec <= 0.0 && (m_InPlayableMission || m_IsHub)) {
         m_CollectiblesDirty = false;
         m_CollectibleRescanCooldownSec = 2.5;
         RescanCollectibles();
+        m_PathUpdateAccumSec = 10.0;
+    }
+
+    if (m_GuidePathEnabled && (m_InPlayableMission || m_IsHub)) {
+        auto* s_Pf = SDK()->Globals()->Pathfinder;
+        if (s_Pf && (m_NavGraphDirty || !m_NavPathfinder.HasGraph()) && m_NavRebuildCooldownSec <= 0.0) {
+            m_NavGraphDirty = false;
+            m_NavRebuildCooldownSec = 0.75;
+            m_NavPathfinder.RebuildFromPathfinder(s_Pf);
+            m_PathUpdateAccumSec = 10.0;
+        }
     }
 
     const bool s_Paused = SDK()->Globals()->GameTimeManager && SDK()->Globals()->GameTimeManager->m_bPaused;
@@ -703,6 +786,7 @@ void StealthHUD::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
         m_RunElapsedSec += s_GameDt;
     }
 
+    m_PathUpdateAccumSec += s_RealDt;
     m_PollAccumulatorSec += s_RealDt;
     if (m_PollAccumulatorSec >= 0.08) {
         const double s_PolledDt = m_PollAccumulatorSec;
@@ -1585,6 +1669,11 @@ void StealthHUD::PollProbesAndEvaluate(double /*p_DeltaSec*/) {
         return a.m_Distance < b.m_Distance;
     });
 
+    if (m_PathUpdateAccumSec >= 0.24) {
+        m_PathUpdateAccumSec = 0.0;
+        UpdateGuidePath(s_ColSnaps);
+    }
+
     StealthSnapshot s_NewSnap;
     s_NewSnap.m_Grade = s_Grade;
     s_NewSnap.m_LiveSubState = std::move(s_LiveLabel);
@@ -1608,9 +1697,127 @@ void StealthHUD::PollProbesAndEvaluate(double /*p_DeltaSec*/) {
     s_NewSnap.m_Collectibles = std::move(s_ColSnaps);
     s_NewSnap.m_ActiveCollectiblesInScene = s_ActiveInScene;
     s_NewSnap.m_CollectiblesInRange = s_InRange;
+    s_NewSnap.m_GuidePath = m_LiveGuidePath;
 
     std::lock_guard s_Lock(m_StateMutex);
     m_Snapshot = std::move(s_NewSnap);
+}
+
+void StealthHUD::UpdateGuidePath(const std::vector<CollectibleMarkerSnapshot>& p_ColSnaps) {
+    GuidePathSnapshot s_Snap{};
+    s_Snap.m_NavStats = m_NavPathfinder.GetStats();
+
+    if (!m_GuidePathEnabled || (!m_InPlayableMission && !m_IsHub) || !m_NavPathfinder.HasGraph()) {
+        m_LiveGuidePath = std::move(s_Snap);
+        return;
+    }
+
+    SVector3 s_PlayerFeet{};
+    if (!TryGetPlayerFeetPosition(s_PlayerFeet)) {
+        m_LiveGuidePath = std::move(s_Snap);
+        return;
+    }
+
+    uint64_t s_PinnedId = m_PinnedCollectibleId.load(std::memory_order_acquire);
+    std::vector<const CollectibleMarkerSnapshot*> s_Eligible;
+    s_Eligible.reserve(p_ColSnaps.size());
+
+    for (const auto& s_C : p_ColSnaps) {
+        if (!s_C.m_HasSpatial || !IsCategoryEnabled(s_C.m_Category)) {
+            continue;
+        }
+        const bool s_Collected = (s_C.m_HasUnlockedProbe && s_C.m_IsUnlocked) || (s_C.m_HasInteractedProbe && s_C.m_HasInteracted);
+        const bool s_IsRemaining = !s_Collected && ((s_C.m_HasUnlockedProbe || s_C.m_HasInteractedProbe) ? true : s_C.m_IsActive);
+        if (m_RadarHideInactive && !s_IsRemaining) {
+            continue;
+        }
+        if (s_C.m_Distance >= 0.0f && s_C.m_Distance > m_RadarMaxDistance && s_C.m_EntityId != s_PinnedId) {
+            continue;
+        }
+        s_Eligible.push_back(&s_C);
+    }
+
+    const bool s_DoCycle = m_RequestCycleGuideTarget.exchange(false, std::memory_order_acq_rel);
+    if (s_DoCycle && !s_Eligible.empty()) {
+        const uint64_t s_CurId = (s_PinnedId != 0) ? s_PinnedId : m_LiveGuidePath.m_TargetEntityId;
+        size_t s_CurIdx = 0;
+        bool s_FoundCur = false;
+        for (size_t i = 0; i < s_Eligible.size(); ++i) {
+            if (s_Eligible[i]->m_EntityId == s_CurId) {
+                s_CurIdx = i;
+                s_FoundCur = true;
+                break;
+            }
+        }
+
+        const size_t s_NextIdx = s_FoundCur ? ((s_CurIdx + 1) % s_Eligible.size()) : 0;
+        if (s_NextIdx == 0) {
+            s_PinnedId = 0;
+        }
+        else {
+            s_PinnedId = s_Eligible[s_NextIdx]->m_EntityId;
+        }
+        m_PinnedCollectibleId.store(s_PinnedId, std::memory_order_release);
+        Logger::Info(
+            "[StealthHUD] GPS guide target -> [{}/{}] {} ({}).",
+            s_NextIdx + 1, s_Eligible.size(), CategoryTag(s_Eligible[s_NextIdx]->m_Category),
+            (s_PinnedId == 0) ? "auto-nearest" : "pinned"
+        );
+    }
+
+    const CollectibleMarkerSnapshot* s_Target = nullptr;
+    int32_t s_TargetIdx = 0;
+    if (s_PinnedId != 0) {
+        for (size_t i = 0; i < s_Eligible.size(); ++i) {
+            if (s_Eligible[i]->m_EntityId == s_PinnedId) {
+                s_Target = s_Eligible[i];
+                s_TargetIdx = static_cast<int32_t>(i + 1);
+                break;
+            }
+        }
+    }
+
+    if (!s_Target) {
+        if (s_PinnedId != 0) {
+            // Pinned collectible was picked up or unloaded -> auto-return to nearest.
+            s_PinnedId = 0;
+            m_PinnedCollectibleId.store(0, std::memory_order_release);
+        }
+        if (!s_Eligible.empty()) {
+            s_Target = s_Eligible.front();
+            s_TargetIdx = 1;
+        }
+    }
+
+    if (!s_Target) {
+        m_LiveGuidePath = std::move(s_Snap);
+        return;
+    }
+
+    NavPathResult s_Path = m_NavPathfinder.ComputePath(
+        SDK()->Globals()->Pathfinder, s_PlayerFeet, s_Target->m_WorldPos, m_GuidePathAvoidObstacles
+    );
+    if (!s_Path.m_Valid) {
+        m_LiveGuidePath = std::move(s_Snap);
+        return;
+    }
+
+    s_Snap.m_Valid = true;
+    s_Snap.m_IsPartial = s_Path.m_IsPartial;
+    s_Snap.m_IsPinned = (s_PinnedId != 0);
+    s_Snap.m_TargetIndex = s_TargetIdx;
+    s_Snap.m_EligibleCount = static_cast<int32_t>(s_Eligible.size());
+    s_Snap.m_TargetEntityId = s_Target->m_EntityId;
+    s_Snap.m_TargetCategory = s_Target->m_Category;
+    s_Snap.m_TargetLabel = !s_Target->m_DisplayTitle.empty() ? s_Target->m_DisplayTitle : CategoryTag(s_Target->m_Category);
+    s_Snap.m_StraightDistance = Distance3D(s_PlayerFeet, s_Target->m_WorldPos);
+    s_Snap.m_WalkDistance = s_Path.m_PathLengthMeters;
+    s_Snap.m_RemainingGap = s_Path.m_RemainingGapMeters;
+    s_Snap.m_PlayerPos = s_PlayerFeet;
+    s_Snap.m_GoalPos = s_Target->m_WorldPos;
+    s_Snap.m_Points = std::move(s_Path.m_Points);
+
+    m_LiveGuidePath = std::move(s_Snap);
 }
 
 void StealthHUD::PublishClearedSnapshot() {
@@ -1724,6 +1931,33 @@ void StealthHUD::OnDrawMenu(zknt::IImGuiRenderer* /*p_Renderer*/) {
     }
 }
 
+bool StealthHUD::CanDrawGameplayLive() const {
+    auto* s_Sceneflow = SDK()->Globals()->GameSceneflowModule;
+    auto* s_SceneCtx = s_Sceneflow ? s_Sceneflow->m_pEntitySceneContext : nullptr;
+    const bool s_ScenePlaying = s_SceneCtx && s_SceneCtx->m_LoadingStage == ESceneLoadingStage::eLoading_ScenePlaying;
+    if (!s_ScenePlaying) {
+        return false;
+    }
+
+    const bool s_GamePaused = SDK()->Globals()->GameTimeManager && SDK()->Globals()->GameTimeManager->m_bPaused;
+    if (s_GamePaused) {
+        return false;
+    }
+
+    if (auto* s_Prog = SDK()->Globals()->KntGameProgressionManager) {
+        if (!s_Prog->m_rCurrentCheckpointEntity) {
+            return false;
+        }
+        const std::string s_LiveCp = SafeZStringToStd(s_Prog->m_rCurrentCheckpointEntity.m_pInterfaceRef->m_name);
+        if (s_LiveCp == "Boot" || s_LiveCp == "MainMenu") {
+            return false;
+        }
+    }
+
+    const bool s_InCutscene = m_HideInCutscenes && m_LiveLetterboxActive.load(std::memory_order_acquire);
+    return !s_InCutscene;
+}
+
 void StealthHUD::OnDrawUI(zknt::IImGuiRenderer* p_Renderer, bool p_HasFocus) {
     StealthSnapshot s_Snap;
     {
@@ -1731,27 +1965,7 @@ void StealthHUD::OnDrawUI(zknt::IImGuiRenderer* p_Renderer, bool p_HasFocus) {
         s_Snap = m_Snapshot;
     }
 
-    // Live check scene & menu/pause state so nothing lingers in Main Menu, Boot, Loading, or Pause/Journal screens.
-    auto* s_Sceneflow = SDK()->Globals()->GameSceneflowModule;
-    auto* s_SceneCtx = s_Sceneflow ? s_Sceneflow->m_pEntitySceneContext : nullptr;
-    const bool s_ScenePlaying = s_SceneCtx && s_SceneCtx->m_LoadingStage == ESceneLoadingStage::eLoading_ScenePlaying;
-    const bool s_GamePaused = SDK()->Globals()->GameTimeManager && SDK()->Globals()->GameTimeManager->m_bPaused;
-
-    bool s_LiveInMenuOrBoot = false;
-    if (auto* s_Prog = SDK()->Globals()->KntGameProgressionManager) {
-        if (!s_Prog->m_rCurrentCheckpointEntity) {
-            s_LiveInMenuOrBoot = true;
-        }
-        else {
-            const std::string s_LiveCp = SafeZStringToStd(s_Prog->m_rCurrentCheckpointEntity.m_pInterfaceRef->m_name);
-            if (s_LiveCp == "Boot" || s_LiveCp == "MainMenu") {
-                s_LiveInMenuOrBoot = true;
-            }
-        }
-    }
-
-    const bool s_InCutscene = m_HideInCutscenes && m_LiveLetterboxActive.load(std::memory_order_acquire);
-    const bool s_CanDrawGameplay = s_ScenePlaying && !s_LiveInMenuOrBoot && !s_GamePaused && !s_InCutscene;
+    const bool s_CanDrawGameplay = CanDrawGameplayLive();
 
     const bool s_AllowedInCurrentMode =
         (s_Snap.m_InPlayableMission && !s_Snap.m_IsTacSim && m_ShowInCampaign)
@@ -1769,6 +1983,313 @@ void StealthHUD::OnDrawUI(zknt::IImGuiRenderer* p_Renderer, bool p_HasFocus) {
 
     if (p_HasFocus && m_ShowSettingsWindow) {
         DrawSettingsWindow(p_Renderer, s_Snap);
+    }
+}
+
+void StealthHUD::OnDepthDraw3D(zknt::IDirectXTKRenderer* p_Renderer) {
+    if (!p_Renderer || !m_GuidePathEnabled || !CanDrawGameplayLive()) {
+        return;
+    }
+
+    GuidePathSnapshot s_Path;
+    bool s_Allowed = false;
+    {
+        std::lock_guard s_Lock(m_StateMutex);
+        s_Allowed = m_Snapshot.m_InPlayableMission || (m_Snapshot.m_IsHub && m_ShowInHub);
+        s_Path = m_Snapshot.m_GuidePath;
+    }
+
+    if (!s_Allowed || !s_Path.m_Valid || s_Path.m_Points.size() < 2) {
+        return;
+    }
+
+    const ImVec4 s_Cat = CategoryColor(s_Path.m_TargetCategory);
+    const float s_BaseAlpha = m_GuidePathOpacity;
+    const auto s_NowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()
+    ).count();
+    const float s_TimeSec = static_cast<float>(s_NowMs % 600000) * 0.001f;
+
+    SVector3 s_CamPos{};
+    const bool s_HasCam = TryGetViewerPosition(s_CamPos);
+
+    auto s_Dot3 = [](const SVector3& a, const SVector3& b) noexcept -> float {
+        return a.x * b.x + a.y * b.y + a.z * b.z;
+    };
+    auto s_Cross3 = [](const SVector3& a, const SVector3& b) noexcept -> SVector3 {
+        return {
+            a.y * b.z - a.z * b.y,
+            a.z * b.x - a.x * b.z,
+            a.x * b.y - a.y * b.x
+        };
+    };
+    auto s_Norm3 = [](const SVector3& v, SVector3& p_Out) noexcept -> bool {
+        const float s_LenSq = v.x * v.x + v.y * v.y + v.z * v.z;
+        if (s_LenSq < 1e-8f) {
+            return false;
+        }
+        const float s_Inv = 1.0f / std::sqrt(s_LenSq);
+        p_Out = {v.x * s_Inv, v.y * s_Inv, v.z * s_Inv};
+        return true;
+    };
+
+    const size_t s_PtCount = s_Path.m_Points.size();
+    std::vector<float> s_CumDist(s_PtCount, 0.0f);
+    for (size_t i = 1; i < s_PtCount; ++i) {
+        s_CumDist[i] = s_CumDist[i - 1] + Distance3D(s_Path.m_Points[i - 1], s_Path.m_Points[i]);
+    }
+    const float s_TotalDist = s_CumDist.back();
+
+    // Compute per-vertex smooth tangent, camera-facing ribbon side vector (prevents edge-on flattening on upper floors),
+    // distance-balanced width scale, and Bond/camera clearance fade.
+    std::vector<SVector3> s_Side(s_PtCount, SVector3(1.0f, 0.0f, 0.0f));
+    std::vector<SVector3> s_ToCam(s_PtCount, SVector3(0.0f, 0.0f, 1.0f));
+    std::vector<float> s_Fade(s_PtCount, 0.0f);
+    std::vector<float> s_WidthScale(s_PtCount, 1.0f);
+
+    for (size_t i = 0; i < s_PtCount; ++i) {
+        SVector3 s_Tan(1.0f, 0.0f, 0.0f);
+        SVector3 s_DPrev{};
+        SVector3 s_DNext{};
+        const bool s_HasPrev = (i > 0) && s_Norm3(s_Path.m_Points[i] - s_Path.m_Points[i - 1], s_DPrev);
+        const bool s_HasNext = (i + 1 < s_PtCount) && s_Norm3(s_Path.m_Points[i + 1] - s_Path.m_Points[i], s_DNext);
+        if (s_HasPrev && s_HasNext) {
+            if (!s_Norm3(s_DPrev + s_DNext, s_Tan)) {
+                s_Tan = s_DNext;
+            }
+        }
+        else if (s_HasNext) {
+            s_Tan = s_DNext;
+        }
+        else if (s_HasPrev) {
+            s_Tan = s_DPrev;
+        }
+
+        float s_CamDist = 8.0f;
+        SVector3 s_ViewDir(0.0f, 0.0f, 1.0f);
+        if (s_HasCam) {
+            const SVector3 s_Diff = s_CamPos - s_Path.m_Points[i];
+            s_CamDist = std::sqrt(s_Diff.x * s_Diff.x + s_Diff.y * s_Diff.y + s_Diff.z * s_Diff.z);
+            if (s_CamDist > 1e-4f) {
+                s_ViewDir = s_Diff * (1.0f / s_CamDist);
+            }
+        }
+        s_ToCam[i] = s_ViewDir;
+
+        // Camera-facing side vector stays lush on horizontal landings at eye level and flat on the floor near Bond.
+        SVector3 s_B = s_Cross3(s_Tan, s_ViewDir);
+        if (!s_Norm3(s_B, s_B)) {
+            if (!s_Norm3(SVector3(-s_Tan.y, s_Tan.x, 0.0f), s_B)) {
+                s_B = SVector3(1.0f, 0.0f, 0.0f);
+            }
+        }
+        if (i > 0 && s_Dot3(s_B, s_Side[i - 1]) < 0.0f) {
+            s_B = SVector3(-s_B.x, -s_B.y, -s_B.z);
+        }
+        s_Side[i] = s_B;
+
+        // Keep Bond's body & near-lens region clean: smoothly fade in 1.35m..2.65m ahead of Bond's feet.
+        const float s_StartFade = std::clamp((s_CumDist[i] - 1.35f) / 1.30f, 0.0f, 1.0f);
+        const float s_CamFade = s_HasCam ? std::clamp((s_CamDist - 2.35f) / 1.45f, 0.0f, 1.0f) : 1.0f;
+        const float s_EndFade = (s_TotalDist > 3.0f) ? std::clamp((s_TotalDist - s_CumDist[i]) / 0.35f, 0.28f, 1.0f) : 1.0f;
+        s_Fade[i] = s_StartFade * s_CamFade * s_EndFade;
+
+        s_WidthScale[i] = s_HasCam ? std::clamp(0.74f + s_CamDist * 0.013f, 0.74f, 1.60f) : 1.0f;
+    }
+
+    // 1) Draw sleek continuous glowing 3D holographic ribbon (outer soft halo + crisp luminous core).
+    for (size_t i = 0; i + 1 < s_PtCount; ++i) {
+        const SVector3& s_A = s_Path.m_Points[i];
+        const SVector3& s_B = s_Path.m_Points[i + 1];
+        if (Distance3D(s_A, s_B) < 0.03f) {
+            continue;
+        }
+
+        const float s_FadeA = s_Fade[i];
+        const float s_FadeB = s_Fade[i + 1];
+        if (s_FadeA <= 0.01f && s_FadeB <= 0.01f) {
+            continue;
+        }
+
+        const float s_HaloWA = 0.080f * s_WidthScale[i];
+        const float s_HaloWB = 0.080f * s_WidthScale[i + 1];
+        const SVector3 s_HOffA = s_Side[i] * s_HaloWA;
+        const SVector3 s_HOffB = s_Side[i + 1] * s_HaloWB;
+        const SVector4 s_HaloColA(s_Cat.x, s_Cat.y, s_Cat.z, 0.20f * s_BaseAlpha * s_FadeA);
+        const SVector4 s_HaloColB(s_Cat.x, s_Cat.y, s_Cat.z, 0.20f * s_BaseAlpha * s_FadeB);
+        p_Renderer->DrawQuad3D(
+            s_A - s_HOffA, s_HaloColA,
+            s_A + s_HOffA, s_HaloColA,
+            s_B + s_HOffB, s_HaloColB,
+            s_B - s_HOffB, s_HaloColB
+        );
+
+        const float s_CoreWA = 0.028f * s_WidthScale[i];
+        const float s_CoreWB = 0.028f * s_WidthScale[i + 1];
+        const SVector3 s_COffA = s_Side[i] * s_CoreWA;
+        const SVector3 s_COffB = s_Side[i + 1] * s_CoreWB;
+        const SVector3 s_LiftA = s_ToCam[i] * 0.008f;
+        const SVector3 s_LiftB = s_ToCam[i + 1] * 0.008f;
+        const SVector4 s_CoreColA(
+            std::min(1.0f, s_Cat.x * 0.85f + 0.18f),
+            std::min(1.0f, s_Cat.y * 0.85f + 0.18f),
+            std::min(1.0f, s_Cat.z * 0.85f + 0.18f),
+            0.66f * s_BaseAlpha * s_FadeA
+        );
+        const SVector4 s_CoreColB(
+            std::min(1.0f, s_Cat.x * 0.85f + 0.18f),
+            std::min(1.0f, s_Cat.y * 0.85f + 0.18f),
+            std::min(1.0f, s_Cat.z * 0.85f + 0.18f),
+            0.66f * s_BaseAlpha * s_FadeB
+        );
+        p_Renderer->DrawQuad3D(
+            s_A - s_COffA + s_LiftA, s_CoreColA,
+            s_A + s_COffA + s_LiftA, s_CoreColA,
+            s_B + s_COffB + s_LiftB, s_CoreColB,
+            s_B - s_COffB + s_LiftB, s_CoreColB
+        );
+    }
+
+    // 2) Draw animated scrolling directional 3D chevrons aligned to the camera-facing ribbon.
+    if (m_GuidePathAnimatedArrows && s_TotalDist > 2.2f) {
+        constexpr float k_Spacing = 2.4f;
+        constexpr float k_Speed = 2.3f;
+        const float s_Phase = std::fmod(s_TimeSec * k_Speed, k_Spacing);
+
+        float s_NextArrowDist = 1.85f + s_Phase;
+
+        for (size_t i = 0; i + 1 < s_PtCount; ++i) {
+            const SVector3& s_A = s_Path.m_Points[i];
+            const SVector3& s_B = s_Path.m_Points[i + 1];
+            const float s_SegStartDist = s_CumDist[i];
+            const float s_SegEndDist = s_CumDist[i + 1];
+            const float s_SegLen = s_SegEndDist - s_SegStartDist;
+            if (s_SegLen < 0.05f) {
+                continue;
+            }
+
+            const SVector3 s_Fwd = (s_B - s_A) * (1.0f / s_SegLen);
+
+            while (s_NextArrowDist < s_SegEndDist && s_NextArrowDist < s_TotalDist - 0.65f) {
+                const float s_T = (s_NextArrowDist - s_SegStartDist) / s_SegLen;
+                const float s_ArrowFade = s_Fade[i] + (s_Fade[i + 1] - s_Fade[i]) * s_T;
+                if (s_ArrowFade > 0.06f) {
+                    const float s_Scale = s_WidthScale[i] + (s_WidthScale[i + 1] - s_WidthScale[i]) * s_T;
+                    SVector3 s_Right = s_Side[i] * (1.0f - s_T) + s_Side[i + 1] * s_T;
+                    if (!s_Norm3(s_Right, s_Right)) {
+                        s_Right = s_Side[i];
+                    }
+                    SVector3 s_ViewLift = s_ToCam[i] * (1.0f - s_T) + s_ToCam[i + 1] * s_T;
+                    s_Norm3(s_ViewLift, s_ViewLift);
+
+                    const SVector3 s_Tip(
+                        s_A.x + (s_B.x - s_A.x) * s_T + s_ViewLift.x * 0.022f,
+                        s_A.y + (s_B.y - s_A.y) * s_T + s_ViewLift.y * 0.022f,
+                        s_A.z + (s_B.z - s_A.z) * s_T + s_ViewLift.z * 0.022f
+                    );
+
+                    const SVector3 s_Back = s_Tip - s_Fwd * (0.17f * s_Scale);
+                    const SVector3 s_LeftWing = s_Back - s_Right * (0.115f * s_Scale);
+                    const SVector3 s_RightWing = s_Back + s_Right * (0.115f * s_Scale);
+                    const SVector3 s_InnerTip = s_Tip - s_Fwd * (0.065f * s_Scale);
+
+                    const SVector4 s_ChevronCol(1.0f, 1.0f, 1.0f, 0.86f * s_BaseAlpha * s_ArrowFade);
+                    const SVector4 s_TailCol(s_Cat.x, s_Cat.y, s_Cat.z, 0.62f * s_BaseAlpha * s_ArrowFade);
+
+                    p_Renderer->DrawTriangle3D(s_Tip, s_ChevronCol, s_LeftWing, s_TailCol, s_InnerTip, s_ChevronCol);
+                    p_Renderer->DrawTriangle3D(s_Tip, s_ChevronCol, s_InnerTip, s_ChevronCol, s_RightWing, s_TailCol);
+                }
+
+                s_NextArrowDist += k_Spacing;
+            }
+        }
+    }
+
+    // 3) Destination floor ring at walkable endpoint.
+    const SVector3& s_EndPt = s_Path.m_Points.back();
+    const float s_Pulse = 1.0f + 0.12f * std::sin(s_TimeSec * 4.2f);
+    const float s_R0 = 0.34f * s_Pulse;
+    const float s_R1 = 0.44f * s_Pulse;
+    const SVector4 s_RingCol = s_Path.m_IsPartial
+        ? SVector4(1.0f, 0.76f, 0.22f, 0.75f * s_BaseAlpha)
+        : SVector4(s_Cat.x, s_Cat.y, s_Cat.z, 0.80f * s_BaseAlpha);
+
+    constexpr int k_RingSegs = 16;
+    constexpr float k_TwoPi = 6.2831853f;
+    for (int k = 0; k < k_RingSegs; ++k) {
+        const float s_A0 = (k_TwoPi * k) / k_RingSegs;
+        const float s_A1 = (k_TwoPi * (k + 1)) / k_RingSegs;
+        const float s_C0 = std::cos(s_A0), s_S0 = std::sin(s_A0);
+        const float s_C1 = std::cos(s_A1), s_S1 = std::sin(s_A1);
+
+        const SVector3 s_P0(s_EndPt.x + s_C0 * s_R0, s_EndPt.y + s_S0 * s_R0, s_EndPt.z + 0.02f);
+        const SVector3 s_P1(s_EndPt.x + s_C0 * s_R1, s_EndPt.y + s_S0 * s_R1, s_EndPt.z + 0.02f);
+        const SVector3 s_P2(s_EndPt.x + s_C1 * s_R1, s_EndPt.y + s_S1 * s_R1, s_EndPt.z + 0.02f);
+        const SVector3 s_P3(s_EndPt.x + s_C1 * s_R0, s_EndPt.y + s_S1 * s_R0, s_EndPt.z + 0.02f);
+        p_Renderer->DrawQuad3D(s_P0, s_RingCol, s_P1, s_RingCol, s_P2, s_RingCol, s_P3, s_RingCol);
+    }
+}
+
+void StealthHUD::OnDraw3D(zknt::IDirectXTKRenderer* p_Renderer) {
+    if (!p_Renderer || !m_GuidePathEnabled || !CanDrawGameplayLive()) {
+        return;
+    }
+
+    GuidePathSnapshot s_Path;
+    bool s_Allowed = false;
+    {
+        std::lock_guard s_Lock(m_StateMutex);
+        s_Allowed = m_Snapshot.m_InPlayableMission || (m_Snapshot.m_IsHub && m_ShowInHub);
+        s_Path = m_Snapshot.m_GuidePath;
+    }
+
+    if (!s_Allowed || !s_Path.m_Valid || s_Path.m_Points.empty()) {
+        return;
+    }
+
+    const ImVec4 s_Cat = CategoryColor(s_Path.m_TargetCategory);
+
+    // Subtle through-wall X-ray line so you can anticipate turns around corners and staircases.
+    if (m_GuidePathThroughWall && s_Path.m_Points.size() >= 2) {
+        const SVector4 s_XrayCol(s_Cat.x, s_Cat.y, s_Cat.z, 0.16f * m_GuidePathOpacity);
+        float s_Accum = 0.0f;
+        for (size_t i = 0; i + 1 < s_Path.m_Points.size(); ++i) {
+            const SVector3& s_A = s_Path.m_Points[i];
+            const SVector3& s_B = s_Path.m_Points[i + 1];
+            const float s_Len = Distance3D(s_A, s_B);
+            s_Accum += s_Len;
+            if (s_Accum < 2.2f) {
+                continue;
+            }
+            p_Renderer->DrawLine3D(s_A, s_XrayCol, s_B, s_XrayCol);
+        }
+    }
+
+    // If the collectible is behind a locked door / window / vent, draw a clear amber dashed jump line to the target.
+    if (s_Path.m_IsPartial) {
+        const SVector3& s_From = s_Path.m_Points.back();
+        const SVector3& s_To = s_Path.m_GoalPos;
+        const float s_Gap = Distance3D(s_From, s_To);
+        if (s_Gap > 0.35f) {
+            constexpr float k_Dash = 0.42f;
+            constexpr float k_Space = 0.32f;
+            const SVector4 s_DashCol(1.0f, 0.78f, 0.26f, 0.72f * m_GuidePathOpacity);
+            for (float d = 0.0f; d < s_Gap; d += (k_Dash + k_Space)) {
+                const float s_T0 = d / s_Gap;
+                const float s_T1 = std::min(1.0f, (d + k_Dash) / s_Gap);
+                const SVector3 s_P0(
+                    s_From.x + (s_To.x - s_From.x) * s_T0,
+                    s_From.y + (s_To.y - s_From.y) * s_T0,
+                    s_From.z + (s_To.z - s_From.z) * s_T0
+                );
+                const SVector3 s_P1(
+                    s_From.x + (s_To.x - s_From.x) * s_T1,
+                    s_From.y + (s_To.y - s_From.y) * s_T1,
+                    s_From.z + (s_To.z - s_From.z) * s_T1
+                );
+                p_Renderer->DrawLine3D(s_P0, s_DashCol, s_P1, s_DashCol);
+            }
+        }
     }
 }
 
@@ -2081,6 +2602,39 @@ void StealthHUD::DrawStealthOverlay(zknt::IImGuiRenderer* p_Renderer, const Stea
                     );
                 }
             }
+
+            if (m_GuidePathEnabled && p_Snap.m_GuidePath.m_Valid && p_Snap.m_InPlayableMission) {
+                const auto& s_Gp = p_Snap.m_GuidePath;
+                const ImVec4 s_Col = CategoryColor(s_Gp.m_TargetCategory);
+                char s_IdxTag[32] = "";
+                if (s_Gp.m_EligibleCount > 1 && s_Gp.m_TargetIndex > 0) {
+                    if (s_Gp.m_IsPinned) {
+                        std::snprintf(s_IdxTag, sizeof(s_IdxTag), " [%d/%d PIN]", s_Gp.m_TargetIndex, s_Gp.m_EligibleCount);
+                    }
+                    else {
+                        std::snprintf(s_IdxTag, sizeof(s_IdxTag), " [%d/%d]", s_Gp.m_TargetIndex, s_Gp.m_EligibleCount);
+                    }
+                }
+                if (s_Gp.m_IsPartial) {
+                    ImGui::TextColored(
+                        ImVec4(s_Col.x, s_Col.y, s_Col.z, 0.92f),
+                        "Route%s: %s %.0fm (%.0fm walk + gap)",
+                        s_IdxTag,
+                        CategoryTag(s_Gp.m_TargetCategory),
+                        s_Gp.m_StraightDistance,
+                        s_Gp.m_WalkDistance
+                    );
+                }
+                else {
+                    ImGui::TextColored(
+                        ImVec4(s_Col.x, s_Col.y, s_Col.z, 0.92f),
+                        "Route%s: %s %.0fm walk",
+                        s_IdxTag,
+                        CategoryTag(s_Gp.m_TargetCategory),
+                        s_Gp.m_WalkDistance
+                    );
+                }
+            }
         }
     }
     ImGui::End();
@@ -2175,6 +2729,45 @@ void StealthHUD::DrawSettingsWindow(zknt::IImGuiRenderer* p_Renderer, const Stea
             ImGui::SameLine();
             s_Dirty |= ImGui::Checkbox("Other / Unclassified", &m_FilterOther);
 
+            ImGui::Separator();
+            ImGui::Text("3D GPS Guide Path (Optional | F8: Toggle | F9: Next Target)");
+            if (ImGui::Checkbox("Enable 3D Floor Guide Path (Hotkey: F8, default OFF)", &m_GuidePathEnabled)) {
+                s_Dirty = true;
+                m_RequestPathRecalc.store(true, std::memory_order_release);
+            }
+            s_Dirty |= ImGui::Checkbox("Subtle Through-Wall Preview Line", &m_GuidePathThroughWall);
+            ImGui::SameLine();
+            s_Dirty |= ImGui::Checkbox("Animated Flow Arrows", &m_GuidePathAnimatedArrows);
+            if (ImGui::Checkbox("Avoid Blocked / Locked Dynamic Obstacles", &m_GuidePathAvoidObstacles)) {
+                s_Dirty = true;
+                m_RequestPathRecalc.store(true, std::memory_order_release);
+            }
+            s_Dirty |= ImGui::SliderFloat("Guide Path Opacity", &m_GuidePathOpacity, 0.25f, 1.0f, "%.2f");
+
+            const auto& s_Gp = p_Snap.m_GuidePath;
+            ImGui::TextDisabled(
+                "NavMesh: %zu tiles, %zu polys (%zu stitched) | Route: %s",
+                s_Gp.m_NavStats.m_LoadedTiles, s_Gp.m_NavStats.m_NodeCount, s_Gp.m_NavStats.m_StitchedEdges,
+                s_Gp.m_Valid ? (s_Gp.m_IsPartial ? "Partial (nearest reachable)" : "Connected") : "Idle"
+            );
+            if (ImGui::Button("Next Target (F9)")) {
+                if (!m_GuidePathEnabled) {
+                    m_GuidePathEnabled = true;
+                    SaveSettings();
+                }
+                m_RequestCycleGuideTarget.store(true, std::memory_order_release);
+                m_RequestPathRecalc.store(true, std::memory_order_release);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Auto Track Nearest")) {
+                m_PinnedCollectibleId.store(0, std::memory_order_release);
+                m_RequestPathRecalc.store(true, std::memory_order_release);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Rebuild NavMesh")) {
+                m_RequestNavRebuild.store(true, std::memory_order_release);
+            }
+
             if (s_Dirty) {
                 SaveSettings();
             }
@@ -2189,15 +2782,18 @@ void StealthHUD::DrawSettingsWindow(zknt::IImGuiRenderer* p_Renderer, const Stea
                 m_RequestCollectibleRescan.store(true, std::memory_order_release);
             }
 
-            if (ImGui::BeginTable("CollectiblesTable", 5, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY, ImVec2(0, 170))) {
+            const uint64_t s_PinnedId = m_PinnedCollectibleId.load(std::memory_order_acquire);
+            if (ImGui::BeginTable("CollectiblesTable", 5, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY, ImVec2(0, 175))) {
                 ImGui::TableSetupColumn("Category");
                 ImGui::TableSetupColumn("Dist");
-                ImGui::TableSetupColumn("Active");
-                ImGui::TableSetupColumn("Name / Parent");
-                ImGui::TableSetupColumn("Interfaces");
+                ImGui::TableSetupColumn("Status");
+                ImGui::TableSetupColumn("Route");
+                ImGui::TableSetupColumn("Title / Parent");
                 ImGui::TableHeadersRow();
 
+                int s_RowIdx = 0;
                 for (const auto& s_C : p_Snap.m_Collectibles) {
+                    ImGui::PushID(s_RowIdx++);
                     ImGui::TableNextRow();
                     ImGui::TableSetColumnIndex(0);
                     ImGui::TextColored(CategoryColor(s_C.m_Category), "%s", CategoryTag(s_C.m_Category));
@@ -2216,9 +2812,19 @@ void StealthHUD::DrawSettingsWindow(zknt::IImGuiRenderer* p_Renderer, const Stea
                         "%s", (s_C.m_HasUnlockedProbe || s_C.m_HasInteractedProbe) ? (s_ColDone ? "Collected" : "Remaining") : (s_C.m_IsActive ? "Active" : "Inactive")
                     );
                     ImGui::TableSetColumnIndex(3);
-                    ImGui::Text("%s [%s]", !s_C.m_DisplayTitle.empty() ? s_C.m_DisplayTitle.c_str() : s_C.m_Name.c_str(), s_C.m_ParentName.c_str());
+                    if (s_Rem && s_C.m_HasSpatial) {
+                        const bool s_IsPinned = (s_PinnedId != 0 && s_PinnedId == s_C.m_EntityId);
+                        if (ImGui::SmallButton(s_IsPinned ? "Pinned" : "Guide")) {
+                            m_PinnedCollectibleId.store(s_IsPinned ? 0 : s_C.m_EntityId, std::memory_order_release);
+                            m_RequestPathRecalc.store(true, std::memory_order_release);
+                        }
+                    }
+                    else {
+                        ImGui::TextDisabled("-");
+                    }
                     ImGui::TableSetColumnIndex(4);
-                    ImGui::TextUnformatted(s_C.m_Interfaces.c_str());
+                    ImGui::Text("%s [%s]", !s_C.m_DisplayTitle.empty() ? s_C.m_DisplayTitle.c_str() : s_C.m_Name.c_str(), s_C.m_ParentName.c_str());
+                    ImGui::PopID();
                 }
                 ImGui::EndTable();
             }
@@ -2451,7 +3057,11 @@ bool StealthHUD::IsCollectibleInterface(const std::string& p_Ifaces, bool p_Incl
 DEFINE_PLUGIN_DETOUR(StealthHUD, void, OnClearScene, ZEntitySceneContext* /*th*/, bool /*p_FullyUnloadScene*/) {
     CleanupProbes();
     m_TrackedCollectibles.clear();
+    m_NavPathfinder.Clear();
+    m_LiveGuidePath = {};
+    m_PinnedCollectibleId.store(0, std::memory_order_release);
     m_CollectiblesDirty = true;
+    m_NavGraphDirty = true;
     m_InPlayableMission = false;
     m_IsTacSim = false;
     m_IsHub = false;
@@ -2470,6 +3080,8 @@ DEFINE_PLUGIN_DETOUR(
     m_CollectiblesDirty = true;
     m_CollectibleRescanCooldownSec = 0.0;
     m_LastLoggedCollectibleCount = static_cast<size_t>(-1);
+    m_NavGraphDirty = true;
+    m_NavRebuildCooldownSec = 0.0;
 
     const std::string s_NewCpName = p_CheckpointEntity ? SafeZStringToStd(p_CheckpointEntity.m_pInterfaceRef->m_name) : "";
     if (!m_InPlayableMission && !m_IsHub) {
@@ -2490,6 +3102,8 @@ DEFINE_PLUGIN_DETOUR(StealthHUD, void, OnLevelSetStatePlaying, ZLevelManager* /*
     m_CollectiblesDirty = true;
     m_CollectibleRescanCooldownSec = 0.0;
     m_LastLoggedCollectibleCount = static_cast<size_t>(-1);
+    m_NavGraphDirty = true;
+    m_NavRebuildCooldownSec = 0.0;
     return {HookAction::Continue()};
 }
 
@@ -2503,6 +3117,16 @@ DEFINE_PLUGIN_DETOUR(
 
 DEFINE_PLUGIN_DETOUR(StealthHUD, void, OnUnloadDynamicBrick, ZEntitySceneContext* /*th*/, const ZRuntimeResourceID& /*p_RuntimeResourceID*/) {
     // Unloaded collectible entities are invalidated automatically on the next 80ms tick via IsValid().
+    return {HookAction::Continue()};
+}
+
+DEFINE_PLUGIN_DETOUR(StealthHUD, void, OnAddLoadedNavMesh, ZPathfinder* /*th*/, const SPendingLoadedNavMesh& /*p_Pending*/) {
+    m_NavGraphDirty = true;
+    return {HookAction::Continue()};
+}
+
+DEFINE_PLUGIN_DETOUR(StealthHUD, bool, OnRemoveLoadedNavMesh, ZPathfinder* /*th*/, ZPathfinderConfiguration* /*p_Config*/) {
+    m_NavGraphDirty = true;
     return {HookAction::Continue()};
 }
 

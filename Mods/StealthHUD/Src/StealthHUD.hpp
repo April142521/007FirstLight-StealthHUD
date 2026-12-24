@@ -14,8 +14,11 @@
 #include <Glacier/ZInput.hpp>
 #include <Glacier/ZKntCampaign.hpp>
 #include <Glacier/ZMath.hpp>
+#include <Glacier/ZPathfinder.hpp>
 #include <Glacier/ZResourceID.hpp>
 #include <Glacier/ZValue.hpp>
+
+#include "NavPathfinder.hpp"
 
 class ZEntitySceneContext;
 class ZKntGameProgressionManager;
@@ -33,6 +36,8 @@ class StealthHUD : public zknt::IPluginInterface {
     void OnEngineInitialized() override;
     void OnDrawMenu(zknt::IImGuiRenderer* p_Renderer) override;
     void OnDrawUI(zknt::IImGuiRenderer* p_Renderer, bool p_HasFocus) override;
+    void OnDraw3D(zknt::IDirectXTKRenderer* p_Renderer) override;
+    void OnDepthDraw3D(zknt::IDirectXTKRenderer* p_Renderer) override;
 
   private:
     enum class EStealthGrade : int {
@@ -170,6 +175,24 @@ class StealthHUD : public zknt::IPluginInterface {
         uint32_t m_PinId = 0;
     };
 
+    struct GuidePathSnapshot {
+        bool m_Valid = false;
+        bool m_IsPartial = false;
+        bool m_IsPinned = false;
+        int32_t m_TargetIndex = 0;
+        int32_t m_EligibleCount = 0;
+        uint64_t m_TargetEntityId = 0;
+        ECollectibleCategory m_TargetCategory = ECollectibleCategory::Other;
+        std::string m_TargetLabel;
+        float m_StraightDistance = 0.0f;
+        float m_WalkDistance = 0.0f;
+        float m_RemainingGap = 0.0f;
+        SVector3 m_PlayerPos{};
+        SVector3 m_GoalPos{};
+        std::vector<SVector3> m_Points;
+        NavGraphStats m_NavStats{};
+    };
+
     struct StealthSnapshot {
         EStealthGrade m_Grade = EStealthGrade::Clean;
         std::string m_LiveSubState = "UNSEEN";
@@ -195,6 +218,7 @@ class StealthHUD : public zknt::IPluginInterface {
         std::vector<CollectibleMarkerSnapshot> m_Collectibles;
         int32_t m_ActiveCollectiblesInScene = 0;
         int32_t m_CollectiblesInRange = 0;
+        GuidePathSnapshot m_GuidePath;
     };
 
     void LoadSettings();
@@ -210,7 +234,9 @@ class StealthHUD : public zknt::IPluginInterface {
 
     void RescanCollectibles();
     void UpdateCollectiblePositions();
+    void UpdateGuidePath(const std::vector<CollectibleMarkerSnapshot>& p_ColSnaps);
     void ScanLoadedSceneEntities();
+    bool CanDrawGameplayLive() const;
 
     void DrawStealthOverlay(zknt::IImGuiRenderer* p_Renderer, const StealthSnapshot& p_Snap);
     void DrawCollectibleRadar(zknt::IImGuiRenderer* p_Renderer, const StealthSnapshot& p_Snap);
@@ -237,6 +263,8 @@ class StealthHUD : public zknt::IPluginInterface {
         IEntityFactory* p_EntityFactory
     );
     DECLARE_PLUGIN_DETOUR(StealthHUD, void, OnUnloadDynamicBrick, ZEntitySceneContext* th, const ZRuntimeResourceID& p_RuntimeResourceID);
+    DECLARE_PLUGIN_DETOUR(StealthHUD, void, OnAddLoadedNavMesh, ZPathfinder* th, const SPendingLoadedNavMesh& p_Pending);
+    DECLARE_PLUGIN_DETOUR(StealthHUD, bool, OnRemoveLoadedNavMesh, ZPathfinder* th, ZPathfinderConfiguration* p_Config);
     DECLARE_PLUGIN_DETOUR(StealthHUD, void, OnSignalOutputPin, ZEntityType** p_Entity, uint32_t p_PinId, const ZObjectRef& p_Data);
 
     bool m_FrameUpdateRegistered = false;
@@ -279,20 +307,38 @@ class StealthHUD : public zknt::IPluginInterface {
     bool m_FilterLegacy = true;
     bool m_FilterOther = true;
 
+    // 3D GPS Guide Path settings
+    bool m_GuidePathEnabled = false;
+    bool m_GuidePathThroughWall = true;
+    bool m_GuidePathAnimatedArrows = true;
+    bool m_GuidePathAvoidObstacles = true;
+    float m_GuidePathOpacity = 0.85f;
+    std::atomic<uint64_t> m_PinnedCollectibleId{0};
+
     // Diagnostics & trigger flags
     std::atomic<bool> m_LogFilteredPinSignals{false};
     std::atomic<bool> m_RequestSceneScan{false};
     std::atomic<bool> m_RequestManualReset{false};
     std::atomic<bool> m_RequestRespawnProbes{false};
     std::atomic<bool> m_RequestCollectibleRescan{false};
+    std::atomic<bool> m_RequestNavRebuild{false};
+    std::atomic<bool> m_RequestPathRecalc{false};
+    std::atomic<bool> m_RequestCycleGuideTarget{false};
 
     // Hotkey inputs
     ZInputAction m_ToggleHudAction;
     ZInputAction m_ToggleRadarAction;
+    ZInputAction m_ToggleGuidePathAction;
+    ZInputAction m_CycleGuideTargetAction;
 
     // Game-thread state
     std::vector<ProbeEntry> m_Probes;
     std::vector<TrackedCollectible> m_TrackedCollectibles;
+    NavPathfinder m_NavPathfinder;
+    bool m_NavGraphDirty = true;
+    double m_NavRebuildCooldownSec = 0.0;
+    double m_PathUpdateAccumSec = 0.0;
+    GuidePathSnapshot m_LiveGuidePath;
     ZEntityRef m_LetterboxEntity;
     IBoolValue* m_LetterboxIface = nullptr;
     std::atomic<bool> m_LiveLetterboxActive{false};

@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/cover.png" alt="007 First Light — Stealth HUD & 3D Collectible Radar" width="100%" />
+  <img src="assets/cover.png" alt="007 First Light — Stealth HUD, 3D Collectible Radar & GPS Guide" width="100%" />
 </p>
 
-<h1 align="center">007 First Light — Stealth HUD &amp; 3D Collectible Radar (StealthHUD)</h1>
+<h1 align="center">007 First Light — Stealth HUD, 3D Collectible Radar &amp; GPS Guide (StealthHUD)</h1>
 
 <p align="center">
   <strong>100% Read-Only • Achievement Safe • Campaign &amp; TacSim • Zero FPS Impact</strong><br/>
@@ -14,7 +14,7 @@
 
 ## Overview
 
-**StealthHUD** is a lightweight, strictly **read-only** runtime overlay mod for IO Interactive's ***007 First Light*** (*007：初露锋芒*). It combines two quality-of-life tools into a single plugin without modifying gameplay mechanics, stats, AI, or save files:
+**StealthHUD** is a lightweight, strictly **read-only** runtime overlay mod for IO Interactive's ***007 First Light*** (*007：初露锋芒*). It combines three quality-of-life tools into a single plugin without modifying gameplay mechanics, stats, AI, or save files:
 
 ### 1. Real-Time Stealth / Unseen Status Indicator (`F7`)
 - **Green (`UNSEEN`)**: Clean stealth run so far.
@@ -35,17 +35,24 @@
 - **Zero FPS impact during gameplay**: full-scene entity indexing runs only on checkpoint transitions or new area brick streaming.
 - Displays a live counter directly on the HUD pill (`Collectibles: X nearby / Y loaded`).
 
+### 3. Optional 3D GPS Guide Path (`F8` Toggle — Default OFF | `F9` Cycle Target)
+- Reads the engine's live **NavPower NavMesh** tiles + dynamic physical obstacles (`ZPFObstacleManager`) to compute real multi-floor walking routes up staircases, across landings, and around locked/blocked doors.
+- **Disabled by default** so your screen stays uncluttered unless you want navigation assistance; press **`F8`** anytime to toggle it on or off (persisted in `StealthHUD.ini`).
+- Renders a sleek color-matched holographic 3D trail with animated directional chevrons, exact staircase/floor elevation hugging, and a pulsing floor destination ring.
+- Press **`F9`** to cycle across remaining collectibles on the map (or manually click **`Guide`** on any collectible in the `~` settings menu).
+- Displays live walking distance & index on the HUD pill (e.g. `Route [1/2]: MEMENTO 8m walk`), and automatically falls back to the nearest reachable spot with an amber dashed jump line when an item is behind a locked door, climb, or vent.
+
 ---
 
 ## Screenshots
 
-| Gameplay HUD & Off-Screen Arrow | 3D Collectible Markers |
+| 3D GPS Guide Path, Restricted HUD & Collectible Markers (v1.1.0) | Gameplay HUD & Off-Screen Arrow |
 | :---: | :---: |
-| ![Gameplay HUD](assets/gameplay.png) | ![3D Markers](assets/markers.png) |
+| ![3D GPS Guide Path](assets/gps_guide.png) | ![Gameplay HUD](assets/gameplay.png) |
 
-| Stealth Indicator Settings (`~`) | Collectible Radar Settings (`~`) |
+| 3D Collectible Markers | Stealth & Radar Settings (`~`) |
 | :---: | :---: |
-| ![Stealth Settings](assets/settings_stealth.png) | ![Radar Settings](assets/settings_radar.png) |
+| ![3D Markers](assets/markers.png) | ![Radar Settings](assets/settings_radar.png) |
 
 ---
 
@@ -54,7 +61,7 @@
 Download the latest release from **[Nexus Mods](https://www.nexusmods.com/007firstlight/mods/276)** or **[GitHub Releases](https://github.com/April142521/007FirstLight-StealthHUD/releases)**:
 
 ### Option A: Standalone Package (Recommended)
-1. Download **`StealthHUD-v1.0.0-Standalone.zip`** (minimal runtime only — **no `Cheats.dll`** bundled).
+1. Download **`StealthHUD-v1.1.0-Standalone.zip`** (minimal runtime only — **no `Cheats.dll`** bundled).
 2. Extract it directly into your game root directory (e.g. `...\steamapps\common\007 First Light\`), confirming these files are placed inside `Retail\`:
    - `Retail\dinput8.dll`
    - `Retail\ZKntSdk.dll`
@@ -64,7 +71,7 @@ Download the latest release from **[Nexus Mods](https://www.nexusmods.com/007fir
 3. Launch the game normally via Steam.
 
 ### Option B: Plugin-Only Package (For existing ZKntSDK users)
-1. Download **`StealthHUD-v1.0.0-PluginOnly.zip`**.
+1. Download **`StealthHUD-v1.1.0-PluginOnly.zip`**.
 2. Copy `Retail\mods\StealthHUD.dll` into `<GameRoot>\Retail\mods\`.
 3. Add `[StealthHUD]` to `<GameRoot>\Retail\mods.ini` (UTF-8 without BOM).
 
@@ -77,9 +84,11 @@ Delete `Retail\dinput8.dll` (and optionally `ZKntSdk.dll`, `ResourceLib_KNT.dll`
 
 | Key | Action |
 | :--- | :--- |
-| **`~`** (Backtick) | Open ZKntSDK top bar → click **`STEALTH & RADAR`** to customize position, scale, opacity, ranges, category filters, and cutscene auto-hide |
+| **`~`** (Backtick) | Open ZKntSDK top bar → click **`STEALTH & RADAR`** to customize position, scale, opacity, ranges, category filters, cutscene auto-hide, and 3D GPS Guide options |
 | **`F6`** | Quick-toggle 3D Collectible Radar |
 | **`F7`** | Quick-toggle Stealth Status HUD |
+| **`F8`** | Quick-toggle Optional 3D GPS Guide Path (**default OFF**) |
+| **`F9`** | Cycle 3D GPS target to the next remaining collectible |
 
 All settings persist automatically in `Retail\mods\StealthHUD.ini`.
 
@@ -106,10 +115,11 @@ This plugin builds inside [OrfeasZ/ZKntSDK](https://github.com/OrfeasZ/ZKntSDK) 
 
 ## 简体中文说明
 
-**007：初露锋芒 — 潜行状态指示灯 & 3D 全收集雷达（严格只读 / 不影响成就）**
+**007：初露锋芒 — 潜行状态指示灯、3D 全收集雷达 & 可选 3D 导航引路线（严格只读 / 不影响成就）**
 
-- **潜行状态指示灯（`F7` 开关）**：默认右上角不遮挡原版任务目标；绿灯 `UNSEEN` / 黄灯 `TRESPASSING`、`BLUFFING` / 红灯 `COMPROMISED`、`IN COMBAT`（锁定触发原因与时间戳）；支持剧情战役与战术模拟（TacSim）；读档自动重置，主菜单、暂停界面与带黑边过场动画自动隐藏。
+- **潜行状态指示灯（`F7` 开关）**：默认右上角不遮挡原版任务目标；绿灯 `UNSEEN` / 黄灯 `TRESPASSING`、`RESTRICTED`、`BLUFFING` / 红灯 `COMPROMISED`、`IN COMBAT`（锁定触发原因与时间戳）；支持剧情战役与战术模拟（TacSim）；读档自动重置，主菜单、暂停界面与带黑边过场动画自动隐藏。
 - **3D 全收集雷达（`F6` 开关）**：支持全部 5 类 92 项收集品（卡牌 / 情报 / 纪念品 / 明信片 / 遗物），实时显示距离与屏幕边缘方向箭头；拾取瞬间自动隐藏，已收集物品自动过滤，正常游玩零帧率损耗。
+- **可选 3D 导航引路线（`F8` 开关，默认关闭 | `F9` 切换下一个收集品）**：直接读取引擎实时 NavMesh 与动态障碍物，自动规划跨楼层、上下楼梯与绕行锁门路线，配有流动箭头与终点脉冲光环；默认关闭保持画面清爽，迷路时随时按 `F8` 开启、按 `F9` 一键切换目标收集品。
 - **安装**：在 [Nexus Mods](https://www.nexusmods.com/007firstlight/mods/276) 或 [GitHub Releases](https://github.com/April142521/007FirstLight-StealthHUD/releases) 下载 `Standalone` 整合包，直接解压到游戏根目录（确保 `dinput8.dll` 等文件位于 `Retail\` 下）即可，按 `~` 键打开顶部栏点击 `STEALTH & RADAR` 自定义所有选项。
 
 ---
