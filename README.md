@@ -6,7 +6,8 @@
 
 <p align="center">
   <strong>100% Read-Only • Achievement Safe • Campaign &amp; TacSim • Zero FPS Impact</strong><br/>
-  Tested on Steam PC <code>v1.4.1.0</code> • Built with <a href="https://github.com/OrfeasZ/ZKntSDK">ZKntSDK</a> • GNU GPLv3
+  Tested on Steam PC <code>v1.4.1.0</code> • Built with <a href="https://github.com/OrfeasZ/ZKntSDK">ZKntSDK</a> • GNU GPLv3<br/>
+  <a href="https://www.nexusmods.com/007firstlight/mods/276"><strong>Download on Nexus Mods</strong></a> • <a href="https://github.com/April142521/007FirstLight-StealthHUD/releases"><strong>GitHub Releases</strong></a>
 </p>
 
 ---
@@ -50,7 +51,7 @@
 
 ## Installation
 
-Download the latest release from the **[Releases](https://github.com/April142521/007FirstLight-StealthHUD/releases)** page:
+Download the latest release from **[Nexus Mods](https://www.nexusmods.com/007firstlight/mods/276)** or **[GitHub Releases](https://github.com/April142521/007FirstLight-StealthHUD/releases)**:
 
 ### Option A: Standalone Package (Recommended)
 1. Download **`StealthHUD-v1.0.0-Standalone.zip`** (minimal runtime only — **no `Cheats.dll`** bundled).
@@ -109,7 +110,7 @@ This plugin builds inside [OrfeasZ/ZKntSDK](https://github.com/OrfeasZ/ZKntSDK) 
 
 - **潜行状态指示灯（`F7` 开关）**：默认右上角不遮挡原版任务目标；绿灯 `UNSEEN` / 黄灯 `TRESPASSING`、`BLUFFING` / 红灯 `COMPROMISED`、`IN COMBAT`（锁定触发原因与时间戳）；支持剧情战役与战术模拟（TacSim）；读档自动重置，主菜单、暂停界面与带黑边过场动画自动隐藏。
 - **3D 全收集雷达（`F6` 开关）**：支持全部 5 类 92 项收集品（卡牌 / 情报 / 纪念品 / 明信片 / 遗物），实时显示距离与屏幕边缘方向箭头；拾取瞬间自动隐藏，已收集物品自动过滤，正常游玩零帧率损耗。
-- **安装**：在 [Releases](https://github.com/April142521/007FirstLight-StealthHUD/releases) 下载 `Standalone` 整合包，直接解压到游戏根目录（确保 `dinput8.dll` 等文件位于 `Retail\` 下）即可，按 `~` 键打开顶部栏点击 `STEALTH & RADAR` 自定义所有选项。
+- **安装**：在 [Nexus Mods](https://www.nexusmods.com/007firstlight/mods/276) 或 [GitHub Releases](https://github.com/April142521/007FirstLight-StealthHUD/releases) 下载 `Standalone` 整合包，直接解压到游戏根目录（确保 `dinput8.dll` 等文件位于 `Retail\` 下）即可，按 `~` 键打开顶部栏点击 `STEALTH & RADAR` 自定义所有选项。
 
 ---
 
