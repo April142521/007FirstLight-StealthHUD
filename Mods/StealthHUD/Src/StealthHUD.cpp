@@ -179,6 +179,204 @@ namespace {
         }
     }
 
+    bool SafeReadEntityRefFromRaw(const void* p_Addr, bool p_IsInterfaceRef, ZEntityRef* p_OutRef) noexcept {
+        if (!p_Addr || !p_OutRef || !SDK() || !SDK()->Globals() || !SDK()->Globals()->EntitySlotMetadata
+            || !*SDK()->Globals()->EntitySlotMetadata) {
+            return false;
+        }
+        __try {
+            const auto* s_Slots = *SDK()->Globals()->EntitySlotMetadata;
+            if (!p_IsInterfaceRef) {
+                const auto s_Ref = *reinterpret_cast<const ZEntityRef*>(p_Addr);
+                if (!s_Ref.m_pObj || reinterpret_cast<uintptr_t>(s_Ref.m_pObj) <= 0x10000 || s_Ref.m_EntityIndex >= 0x1000000) {
+                    return false;
+                }
+                if (s_Ref.m_Validation != s_Slots[s_Ref.m_EntityIndex].GetGeneration()) {
+                    return false;
+                }
+                if (!s_Ref.GetEntity() || reinterpret_cast<int64_t>(*s_Ref.m_pObj) < 0) {
+                    return false;
+                }
+                *p_OutRef = s_Ref;
+                return true;
+            }
+
+            const auto s_IfaceRef = *reinterpret_cast<const TInterfaceRef<void>*>(p_Addr);
+            if (!s_IfaceRef.m_pInterfaceRef || reinterpret_cast<uintptr_t>(s_IfaceRef.m_pInterfaceRef) <= 0x10000
+                || s_IfaceRef.m_EntityIndex >= 0x1000000) {
+                return false;
+            }
+            if (s_IfaceRef.m_Validation != s_Slots[s_IfaceRef.m_EntityIndex].GetGeneration()) {
+                return false;
+            }
+            const auto s_VTable = *reinterpret_cast<const uintptr_t* const*>(s_IfaceRef.m_pInterfaceRef);
+            if (!s_VTable || reinterpret_cast<uintptr_t>(s_VTable) <= 0x10000) {
+                return false;
+            }
+            const auto* s_Locator = reinterpret_cast<const RTTICompleteObjectLocator*>(s_VTable[-1]);
+            if (!s_Locator || reinterpret_cast<uintptr_t>(s_Locator) <= 0x10000 || s_Locator->signature != 1 || s_Locator->offset > 0x10000) {
+                return false;
+            }
+            auto* s_Impl = reinterpret_cast<ZEntityImpl*>(reinterpret_cast<uintptr_t>(s_IfaceRef.m_pInterfaceRef) - s_Locator->offset);
+            ZEntityRef s_Ref{};
+            s_Impl->GetID(s_Ref);
+            if (!s_Ref.m_pObj || s_Ref.m_EntityIndex != s_IfaceRef.m_EntityIndex || s_Ref.m_Validation != s_IfaceRef.m_Validation) {
+                return false;
+            }
+            *p_OutRef = s_Ref;
+            return true;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    bool SafeGetSubEntity(
+        IEntityBlueprintFactory* p_Factory,
+        ZEntityType** p_RootObj,
+        int p_Index,
+        ZEntityRef* p_OutRef,
+        IEntityBlueprintFactory** p_OutSubBp
+    ) noexcept {
+        if (!p_Factory || !p_RootObj || !p_OutRef) {
+            return false;
+        }
+        __try {
+            ZEntityType** s_Obj = p_Factory->GetSubEntity(p_RootObj, p_Index);
+            if (!s_Obj || reinterpret_cast<uintptr_t>(s_Obj) <= 0x10000) {
+                return false;
+            }
+            if (reinterpret_cast<int64_t>(*s_Obj) < 0) {
+                return false;
+            }
+            ZEntityRef s_Ref(s_Obj);
+            if (!s_Ref || !s_Ref.GetEntity() || !s_Ref->GetType()) {
+                return false;
+            }
+            *p_OutRef = s_Ref;
+            if (p_OutSubBp) {
+                *p_OutSubBp = p_Factory->GetSubEntityBlueprint(p_Index);
+            }
+            return true;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    bool SafeGetTemplatePinCounts(const STemplateEntityBlueprint* p_Tbp, size_t* p_OutPins, size_t* p_OutOverrides) noexcept {
+        if (!p_Tbp || !p_OutPins || !p_OutOverrides) {
+            return false;
+        }
+        __try {
+            const size_t s_Pins = p_Tbp->pinConnections.size();
+            const size_t s_Ovs = p_Tbp->pinConnectionOverrides.size();
+            *p_OutPins = (s_Pins < 250000) ? s_Pins : 0;
+            *p_OutOverrides = (s_Ovs < 100000) ? s_Ovs : 0;
+            return true;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    bool TryReadEntityRefProperty(const ZEntityRef& p_Entity, uint32_t p_PropHash, ZEntityRef* p_OutRef) {
+        if (!p_Entity || !p_Entity.m_pObj || !p_OutRef) {
+            return false;
+        }
+        const auto* s_Impl = p_Entity.GetEntity();
+        if (!s_Impl) {
+            return false;
+        }
+        const auto* s_Type = s_Impl->GetType();
+        if (!s_Type || !s_Type->m_pPropertyData) {
+            return false;
+        }
+        const SPropertyData* s_Prop = s_Type->FindProperty(p_PropHash);
+        if (!s_Prop || !s_Prop->m_pPropertyInfo || !s_Prop->m_pPropertyInfo->m_Type) {
+            return false;
+        }
+        const auto* s_TypeInfo = s_Prop->m_pPropertyInfo->m_Type->GetTypeInfo();
+        if (!s_TypeInfo || !s_TypeInfo->pszTypeName) {
+            return false;
+        }
+        const std::string_view s_TypeName(s_TypeInfo->pszTypeName);
+        const bool s_IsIfaceRef = s_TypeName.find("TInterfaceRef") != std::string_view::npos;
+        const bool s_IsEntRef = s_TypeName.find("TEntityRef") != std::string_view::npos || s_TypeName == "ZEntityRef";
+        if (!s_IsIfaceRef && !s_IsEntRef) {
+            return false;
+        }
+        const void* s_Addr = reinterpret_cast<const void*>(reinterpret_cast<uintptr_t>(p_Entity.m_pObj) + s_Prop->m_nPropertyOffset);
+        return SafeReadEntityRefFromRaw(s_Addr, s_IsIfaceRef, p_OutRef);
+    }
+
+    bool SafeReadPinConnection(
+        const STemplateEntityBlueprint* p_Tbp,
+        size_t p_Idx,
+        int32_t* p_OutFrom,
+        int32_t* p_OutTo
+    ) noexcept {
+        if (!p_Tbp || !p_OutFrom || !p_OutTo) {
+            return false;
+        }
+        __try {
+            if (p_Idx >= p_Tbp->pinConnections.size()) {
+                return false;
+            }
+            const auto& s_Conn = p_Tbp->pinConnections[p_Idx];
+            *p_OutFrom = s_Conn.fromID;
+            *p_OutTo = s_Conn.toID;
+            return true;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    bool SafeReadPinOverride(
+        const STemplateEntityBlueprint* p_Tbp,
+        size_t p_Idx,
+        int32_t* p_OutFromIdx,
+        int32_t* p_OutFromExt,
+        int32_t* p_OutToIdx,
+        int32_t* p_OutToExt
+    ) noexcept {
+        if (!p_Tbp || !p_OutFromIdx || !p_OutFromExt || !p_OutToIdx || !p_OutToExt) {
+            return false;
+        }
+        __try {
+            if (p_Idx >= p_Tbp->pinConnectionOverrides.size()) {
+                return false;
+            }
+            const auto& s_Conn = p_Tbp->pinConnectionOverrides[p_Idx];
+            *p_OutFromIdx = s_Conn.fromEntity.entityIndex;
+            *p_OutFromExt = s_Conn.fromEntity.externalSceneIndex;
+            *p_OutToIdx = s_Conn.toEntity.entityIndex;
+            *p_OutToExt = s_Conn.toEntity.externalSceneIndex;
+            return true;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    struct BfsVisitKey {
+        uintptr_t m_Factory = 0;
+        uintptr_t m_Entity = 0;
+
+        bool operator==(const BfsVisitKey& p_Other) const noexcept {
+            return m_Factory == p_Other.m_Factory && m_Entity == p_Other.m_Entity;
+        }
+    };
+
+    struct BfsVisitKeyHash {
+        size_t operator()(const BfsVisitKey& p_Key) const noexcept {
+            const size_t h1 = std::hash<uintptr_t>{}(p_Key.m_Factory);
+            const size_t h2 = std::hash<uintptr_t>{}(p_Key.m_Entity);
+            return h1 ^ (h2 * 0x9E3779B97F4A7C15ULL + 0x9E3779B9ULL + (h1 << 6) + (h1 >> 2));
+        }
+    };
+
     bool SafeReadDoorLockInfo(
         const void* p_DoorEntity,
         uint8_t* p_OutState,
@@ -352,9 +550,9 @@ namespace {
         if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
             return false;
         }
-        // Skip unplaced origin entities at exact (0,0,0) or absurd coordinates.
+        // Skip unplaced origin placeholders (including (0,0,0.1) mid-stream prompt anchors) or absurd coordinates.
         const float s_MagSq = p.x * p.x + p.y * p.y + p.z * p.z;
-        return s_MagSq > 0.0001f && s_MagSq < 1.0e10f;
+        return s_MagSq > 0.25f && s_MagSq < 1.0e10f;
     }
 
     ZEntityRef FindBestSpatialEntity(const ZEntityRef& p_Entity, SVector3& p_OutPos, ZEntityRef* p_OutOriginFallback = nullptr) {
@@ -832,7 +1030,7 @@ void StealthHUD::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
         m_NavRebuildCooldownSec = std::max(0.0, m_NavRebuildCooldownSec - s_RealDt);
     }
 
-    if (m_CollectiblesDirty && m_CollectibleRescanCooldownSec <= 0.0 && (m_InPlayableMission || m_IsHub)) {
+    if (m_CollectiblesDirty && m_CollectibleRescanCooldownSec <= 0.0 && (m_InPlayableMission || (m_IsHub && m_ShowInHub))) {
         m_CollectiblesDirty = false;
         m_CollectibleRescanCooldownSec = 2.5;
         m_DynamicScanAccumSec = 0.0;
@@ -840,7 +1038,7 @@ void StealthHUD::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
         m_PathUpdateAccumSec = 10.0;
     }
 
-    if ((m_InPlayableMission || m_IsHub) && (m_RadarEnabled || m_GuidePathEnabled)) {
+    if ((m_InPlayableMission || (m_IsHub && m_ShowInHub)) && (m_RadarEnabled || m_GuidePathEnabled)) {
         m_DynamicScanAccumSec += s_RealDt;
         if (m_DynamicScanAccumSec >= 2.0) {
             m_DynamicScanAccumSec = 0.0;
@@ -848,7 +1046,7 @@ void StealthHUD::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
         }
     }
 
-    if (m_GuidePathEnabled && (m_InPlayableMission || m_IsHub) && (m_ForceNavRebuild || !m_TrackedCollectibles.empty())) {
+    if (m_GuidePathEnabled && (m_InPlayableMission || (m_IsHub && m_ShowInHub)) && (m_ForceNavRebuild || !m_TrackedCollectibles.empty())) {
         auto* s_Pf = SDK()->Globals()->Pathfinder;
         if (s_Pf && (m_NavGraphDirty || !m_NavPathfinder.HasGraph()) && m_NavRebuildCooldownSec <= 0.0) {
             const bool s_Force = m_ForceNavRebuild;
@@ -1096,7 +1294,29 @@ void StealthHUD::RescanCollectibles() {
     const STypeID* s_TypeColNotif = s_TypeReg->GetTypeID("ZUITriggerCollectibleNotificationEntity");
     const STypeID* s_TypeColDef = s_TypeReg->GetTypeID("ZCollectibleDefinition");
     const STypeID* s_TypeDoor = s_TypeReg->GetTypeID("ZDoorEntity");
+    const STypeID* s_TypeUIPromptBase = s_TypeReg->GetTypeID("ZUIPromptAspectBase");
+    const STypeID* s_TypeInspectAspect = s_TypeReg->GetTypeID("ZInspectObjectAspect");
     const STypeID* s_TypeUnlockableUI = m_RadarIncludeUnlockables ? s_TypeReg->GetTypeID("ZInteractionUIProvider_Unlockable") : nullptr;
+
+    static const uint32_t s_HashUiProvider = Hash::Crc32("m_uiProvider", 12);
+    static const uint32_t s_HashPromptPosition = Hash::Crc32("m_promptPosition", 16);
+    static const uint32_t s_HashInspectAnchor = Hash::Crc32("m_inspectAnchor", 15);
+    static const uint32_t s_HashCanStart = Hash::Crc32("m_canStart", 10);
+
+    auto s_ResolvePromptSpatial = [&](const ZEntityRef& p_PromptEnt, SVector3& p_OutPos, ZEntityRef* p_OutFallback) -> ZEntityRef {
+        ZEntityRef s_PropRef{};
+        if (TryReadEntityRefProperty(p_PromptEnt, s_HashPromptPosition, &s_PropRef)) {
+            if (ZEntityRef s_Sp = FindBestSpatialEntity(s_PropRef, p_OutPos, p_OutFallback)) {
+                return s_Sp;
+            }
+        }
+        if (TryReadEntityRefProperty(p_PromptEnt, s_HashInspectAnchor, &s_PropRef)) {
+            if (ZEntityRef s_Sp = FindBestSpatialEntity(s_PropRef, p_OutPos, p_OutFallback)) {
+                return s_Sp;
+            }
+        }
+        return FindBestSpatialEntity(p_PromptEnt, p_OutPos, p_OutFallback);
+    };
 
     // 1) Build catalog lookup from global ZCollectibleDefinition entities (Cards_XX, Intel_XX, Memento_XX, Postcard_XX, Legacy_XX).
     struct CatalogInfo {
@@ -1161,17 +1381,24 @@ void StealthHUD::RescanCollectibles() {
         }
     }
 
-    // 2) Full-scene fast STypeID BFS over DynamicBricks + MainBricks (no string allocs per visited node!).
-    struct QueueItem {
+    // 2) Full-scene fast STypeID BFS over DynamicBricks + DynamicEntities + MainBricks + SceneRoot.
+    // Key visited expansions by (factoryPtr, entityPtr) so nested root-forwarding templates/aspects
+    // whose root sub-entity shares the exact same pointer as the outer entity are ALWAYS expanded
+    // (matches Editor/EntityTree.cpp).
+    struct BfsNode {
         IEntityBlueprintFactory* m_Factory = nullptr;
         ZEntityRef m_Root;
-        std::string m_ParentName;
+        int32_t m_ParentNode = -1;
+        int32_t m_IndexInParent = -1;
+        const char* m_RootTag = nullptr;
     };
 
-    std::queue<QueueItem> s_Queue;
-    std::unordered_set<uintptr_t> s_VisitedRoots;
+    std::vector<BfsNode> s_Nodes;
+    s_Nodes.reserve(8192);
+    std::unordered_set<BfsVisitKey, BfsVisitKeyHash> s_VisitedExpansions;
+    s_VisitedExpansions.reserve(16384);
 
-    auto s_EnqueueRoot = [&](ZEntityType** p_Obj, IEntityBlueprintFactory* p_Bp, const std::string& p_Name) {
+    auto s_EnqueueNode = [&](ZEntityType** p_Obj, IEntityBlueprintFactory* p_Bp, int32_t p_ParentNode, int32_t p_IdxInParent, const char* p_Tag) {
         if (!p_Obj || !p_Bp) {
             return;
         }
@@ -1179,58 +1406,90 @@ void StealthHUD::RescanCollectibles() {
         if (!s_Ref || !s_Ref.GetEntity() || !s_Ref->GetType()) {
             return;
         }
-        if (s_VisitedRoots.insert(reinterpret_cast<uintptr_t>(s_Ref.GetEntity())).second) {
-            s_Queue.push({p_Bp, s_Ref, p_Name});
+        const BfsVisitKey s_Key{reinterpret_cast<uintptr_t>(p_Bp), reinterpret_cast<uintptr_t>(s_Ref.GetEntity())};
+        if (s_VisitedExpansions.insert(s_Key).second) {
+            s_Nodes.push_back({p_Bp, s_Ref, p_ParentNode, p_IdxInParent, p_Tag});
         }
     };
 
-    // Enqueue DynamicBricks, dynamically spawned EntityManager roots (e.g. safe/container contents), then MainBricks.
     for (const auto& s_Brick : s_SceneCtx->m_aDynamicBrickEntities) {
         if (!s_Brick.second) {
             continue;
         }
         auto s_It = s_SceneCtx->m_aDynamicBrickBlueprintFactories.find(s_Brick.first);
         if (s_It != s_SceneCtx->m_aDynamicBrickBlueprintFactories.end() && s_It->second) {
-            s_EnqueueRoot(s_Brick.second, s_It->second, "DynamicBrick");
+            s_EnqueueNode(s_Brick.second, s_It->second, -1, -1, "DynamicBrick");
         }
     }
 
+    std::vector<ZEntityRef> s_LeafDynamicRoots;
     if (SDK()->Globals()->EntityManager) {
         for (const auto& s_Dyn : SDK()->Globals()->EntityManager->m_DynamicEntities) {
             ZEntityRef s_RootRef = s_Dyn.second.first;
             auto* s_Factory = s_Dyn.second.second.GetResource();
-            if (!s_RootRef || !s_RootRef.m_pObj || !s_Factory) {
+            if (!s_RootRef || !s_RootRef.m_pObj || !s_RootRef.GetEntity() || !s_Factory) {
                 continue;
             }
             if (IEntityBlueprintFactory* s_Bp = s_Factory->GetBlueprint()) {
-                s_EnqueueRoot(s_RootRef.m_pObj, s_Bp, "DynamicEntity");
+                if (s_Bp->GetSubEntitiesCount() > 0) {
+                    s_EnqueueNode(s_RootRef.m_pObj, s_Bp, -1, -1, "DynamicEntity");
+                }
+                else {
+                    s_LeafDynamicRoots.push_back(s_RootRef);
+                }
             }
         }
     }
 
     for (const auto& s_Brick : s_SceneCtx->m_SceneConfig->m_aMainBricks) {
         if (s_Brick.m_EntityType && s_Brick.m_BrickFactory) {
-            s_EnqueueRoot(s_Brick.m_EntityType, s_Brick.m_BrickFactory->GetBlueprint(), "MainBrick");
+            s_EnqueueNode(s_Brick.m_EntityType, s_Brick.m_BrickFactory->GetBlueprint(), -1, -1, "MainBrick");
         }
     }
 
-    auto s_ResolveSubName = [](IEntityBlueprintFactory* p_Bp, const STemplateEntityBlueprint* p_Tbp, const ZAspectEntityBlueprintFactory* p_Abp, uint64_t p_Idx) -> std::string {
-        if (p_Tbp && p_Idx < p_Tbp->subEntities.size()) {
-            return SafeZStringToStd(p_Tbp->subEntities[p_Idx].entityName);
+    auto s_ResolveSubName = [](IEntityBlueprintFactory* p_Bp, uint64_t p_Idx) -> std::string {
+        if (!p_Bp) {
+            return {};
         }
-        if (p_Abp && p_Idx < p_Abp->m_aSubEntitiesLookUp.size()) {
-            const uint32_t s_AspectIdx = p_Abp->m_aSubEntitiesLookUp[p_Idx].m_nAspectIdx;
-            const uint32_t s_SubIdx = p_Abp->m_aSubEntitiesLookUp[p_Idx].m_nSubentityIdx;
-            if (s_AspectIdx < p_Abp->m_blueprintResources.size()) {
-                const auto* s_AspTbp = reinterpret_cast<ZTemplateEntityBlueprintFactory*>(p_Abp->m_blueprintResources[s_AspectIdx]);
-                if (s_AspTbp && s_AspTbp->IsTemplateEntityBlueprintFactory() && s_AspTbp->m_pTemplateEntityBlueprint
-                    && s_SubIdx < s_AspTbp->m_pTemplateEntityBlueprint->subEntities.size()) {
-                    return SafeZStringToStd(s_AspTbp->m_pTemplateEntityBlueprint->subEntities[s_SubIdx].entityName);
+        if (p_Bp->IsTemplateEntityBlueprintFactory()) {
+            const auto* s_Tbp = reinterpret_cast<ZTemplateEntityBlueprintFactory*>(p_Bp)->m_pTemplateEntityBlueprint;
+            if (s_Tbp && p_Idx < s_Tbp->subEntities.size()) {
+                return SafeZStringToStd(s_Tbp->subEntities[p_Idx].entityName);
+            }
+        }
+        else if (p_Bp->IsAspectEntityBlueprintFactory()) {
+            const auto* s_Abp = reinterpret_cast<ZAspectEntityBlueprintFactory*>(p_Bp);
+            if (p_Idx < s_Abp->m_aSubEntitiesLookUp.size()) {
+                const uint32_t s_AspectIdx = s_Abp->m_aSubEntitiesLookUp[p_Idx].m_nAspectIdx;
+                const uint32_t s_SubIdx = s_Abp->m_aSubEntitiesLookUp[p_Idx].m_nSubentityIdx;
+                if (s_AspectIdx < s_Abp->m_blueprintResources.size()) {
+                    const auto* s_AspTbp = reinterpret_cast<ZTemplateEntityBlueprintFactory*>(s_Abp->m_blueprintResources[s_AspectIdx]);
+                    if (s_AspTbp && s_AspTbp->IsTemplateEntityBlueprintFactory() && s_AspTbp->m_pTemplateEntityBlueprint
+                        && s_SubIdx < s_AspTbp->m_pTemplateEntityBlueprint->subEntities.size()) {
+                        return SafeZStringToStd(s_AspTbp->m_pTemplateEntityBlueprint->subEntities[s_SubIdx].entityName);
+                    }
                 }
             }
         }
-        (void)p_Bp;
         return {};
+    };
+
+    auto s_ResolveNodeParentName = [&](int32_t p_NodeIdx) -> std::string {
+        int32_t s_Cur = p_NodeIdx;
+        for (int s_Depth = 0; s_Depth < 8 && s_Cur >= 0 && static_cast<size_t>(s_Cur) < s_Nodes.size(); ++s_Depth) {
+            const BfsNode& s_N = s_Nodes[static_cast<size_t>(s_Cur)];
+            if (s_N.m_ParentNode >= 0 && s_N.m_IndexInParent >= 0) {
+                std::string s_Name = s_ResolveSubName(s_Nodes[static_cast<size_t>(s_N.m_ParentNode)].m_Factory, static_cast<uint64_t>(s_N.m_IndexInParent));
+                if (!s_Name.empty()) {
+                    return s_Name;
+                }
+            }
+            if (s_N.m_RootTag) {
+                return s_N.m_RootTag;
+            }
+            s_Cur = s_N.m_ParentNode;
+        }
+        return "Scene";
     };
 
     auto s_TryReadDefRef = [&](const ZEntityRef& p_Ent, bool p_IsUnlock, bool p_IsIsUnlocked, bool p_IsNotif) -> ZEntityRef {
@@ -1257,36 +1516,49 @@ void StealthHUD::RescanCollectibles() {
         return {};
     };
 
-    std::vector<TrackedCollectible> s_RawFound;
-    std::unordered_set<uint64_t> s_SeenIds;
-    std::unordered_set<uint64_t> s_SeenDoorIds;
+    struct PromptSpatialHit {
+        ZEntityRef m_SpatialRef;
+        SVector3 m_WorldPos{};
+    };
+    std::unordered_map<uintptr_t, PromptSpatialHit> s_PromptSpatialByUiProvider;
+    std::unordered_map<uintptr_t, PromptSpatialHit> s_PromptSpatialByUnlockProbe;
+
+    struct RawHit {
+        int32_t m_NodeIdx = -1;
+        int32_t m_SubIdx = -1;
+        ZEntityRef m_Entity;
+        bool m_HitColUI = false;
+        bool m_HitUnlock = false;
+        bool m_HitIsUnlocked = false;
+        bool m_HitNotif = false;
+        bool m_HitUnlockableUI = false;
+    };
+
+    std::vector<RawHit> s_RawHits;
+    std::unordered_set<uintptr_t> s_SeenCollectiblePtrs;
+    std::unordered_set<uintptr_t> s_SeenDoorPtrs;
     std::unordered_map<uintptr_t, ZEntityRef> s_UnlockedProbeByDef;
-    constexpr size_t k_MaxVisited = 10000000;
+    constexpr size_t k_MaxVisited = 20000000;
     size_t s_Steps = 0;
-    size_t s_SkippedNonSpatial = 0;
+    bool s_HitVisitCap = false;
 
-    while (!s_Queue.empty() && s_Steps < k_MaxVisited) {
-        QueueItem s_Item = std::move(s_Queue.front());
-        s_Queue.pop();
-
-        if (!s_Item.m_Root || !s_Item.m_Factory) {
+    for (size_t s_Head = 0; s_Head < s_Nodes.size() && s_Steps < k_MaxVisited; ++s_Head) {
+        IEntityBlueprintFactory* s_Factory = s_Nodes[s_Head].m_Factory;
+        ZEntityRef s_Root = s_Nodes[s_Head].m_Root;
+        if (!s_Root || !s_Factory) {
             continue;
         }
 
-        const uint64_t s_SubCount = s_Item.m_Factory->GetSubEntitiesCount();
-        const bool s_IsTemplateBp = s_Item.m_Factory->IsTemplateEntityBlueprintFactory();
-        const bool s_IsAspectBp = s_Item.m_Factory->IsAspectEntityBlueprintFactory();
-        const auto* s_TemplateBpFactory = s_IsTemplateBp ? reinterpret_cast<ZTemplateEntityBlueprintFactory*>(s_Item.m_Factory) : nullptr;
-        const auto* s_TemplateBp = s_TemplateBpFactory ? s_TemplateBpFactory->m_pTemplateEntityBlueprint : nullptr;
-        const auto* s_AspectBp = s_IsAspectBp ? reinterpret_cast<ZAspectEntityBlueprintFactory*>(s_Item.m_Factory) : nullptr;
-
-        for (uint64_t i = 0; i < s_SubCount && s_Steps < k_MaxVisited; ++i) {
-            ++s_Steps;
-            ZEntityRef s_Sub = s_Item.m_Factory->GetSubEntity(s_Item.m_Root.m_pObj, static_cast<int>(i));
-            if (!s_Sub || !s_Sub.m_pObj || !s_Sub.GetEntity()) {
-                continue;
+        const uint64_t s_SubCount = s_Factory->GetSubEntitiesCount();
+        for (uint64_t i = 0; i < s_SubCount; ++i) {
+            if (++s_Steps >= k_MaxVisited) {
+                s_HitVisitCap = true;
+                break;
             }
-            if (reinterpret_cast<int64_t>(*s_Sub.m_pObj) < 0) {
+
+            ZEntityRef s_Sub{};
+            IEntityBlueprintFactory* s_SubBp = nullptr;
+            if (!SafeGetSubEntity(s_Factory, s_Root.m_pObj, static_cast<int>(i), &s_Sub, &s_SubBp)) {
                 continue;
             }
             const auto* s_Type = s_Sub->GetType();
@@ -1294,22 +1566,49 @@ void StealthHUD::RescanCollectibles() {
                 continue;
             }
 
-            IEntityBlueprintFactory* s_SubBp = s_Item.m_Factory->GetSubEntityBlueprint(static_cast<int>(i));
             if (s_SubBp && s_SubBp->GetSubEntitiesCount() > 0) {
-                if (s_VisitedRoots.insert(reinterpret_cast<uintptr_t>(s_Sub.GetEntity())).second) {
-                    std::string s_ChildName = s_ResolveSubName(s_Item.m_Factory, s_TemplateBp, s_AspectBp, i);
-                    s_Queue.push({s_SubBp, s_Sub, s_ChildName.empty() ? s_Item.m_ParentName : std::move(s_ChildName)});
-                }
+                s_EnqueueNode(s_Sub.m_pObj, s_SubBp, static_cast<int32_t>(s_Head), static_cast<int32_t>(i), nullptr);
             }
+
+            const uintptr_t s_EntPtr = reinterpret_cast<uintptr_t>(s_Sub.GetEntity());
 
             // Track ZDoorEntity instances in the exact same BFS pass for live locked-door routing avoidance.
             if (s_TypeDoor && HasInterfaceTypeFast(s_Type, s_TypeDoor)) {
-                const uint64_t s_DoorId = s_Type->m_nEntityID;
-                if (s_SeenDoorIds.insert(s_DoorId).second) {
+                if (s_SeenDoorPtrs.insert(s_EntPtr).second) {
                     SVector3 s_DoorPos{};
                     ZEntityRef s_DoorSp = FindBestSpatialEntity(s_Sub, s_DoorPos);
                     if (s_DoorSp) {
-                        m_TrackedDoors.push_back({s_DoorId, s_Sub, s_DoorSp});
+                        m_TrackedDoors.push_back({s_Type->m_nEntityID, s_Sub, s_DoorSp});
+                    }
+                }
+            }
+
+            // Index ZUIPromptAspectBase / ZInspectObjectAspect -> m_uiProvider / m_canStart spatial mappings
+            // so non-spatial ZInteractionUIProvider_Collectible & inspectable collectibles always resolve their 3D prompt anchor.
+            if ((s_TypeUIPromptBase && HasInterfaceTypeFast(s_Type, s_TypeUIPromptBase))
+                || (s_TypeInspectAspect && HasInterfaceTypeFast(s_Type, s_TypeInspectAspect))) {
+                ZEntityRef s_UiProvRef{};
+                if (TryReadEntityRefProperty(s_Sub, s_HashUiProvider, &s_UiProvRef) && s_UiProvRef.GetEntity() && s_UiProvRef->GetType()) {
+                    const auto* s_UiType = s_UiProvRef->GetType();
+                    if (HasInterfaceTypeFast(s_UiType, s_TypeColUI)
+                        || (s_TypeUnlockableUI && HasInterfaceTypeFast(s_UiType, s_TypeUnlockableUI))) {
+                        SVector3 s_PromptPos{};
+                        if (ZEntityRef s_PromptSp = s_ResolvePromptSpatial(s_Sub, s_PromptPos, nullptr)) {
+                            s_PromptSpatialByUiProvider.try_emplace(
+                                reinterpret_cast<uintptr_t>(s_UiProvRef.GetEntity()), PromptSpatialHit{s_PromptSp, s_PromptPos}
+                            );
+                        }
+                    }
+                }
+                ZEntityRef s_CanStartRef{};
+                if (TryReadEntityRefProperty(s_Sub, s_HashCanStart, &s_CanStartRef) && s_CanStartRef.GetEntity() && s_CanStartRef->GetType()) {
+                    if (HasInterfaceTypeFast(s_CanStartRef->GetType(), s_TypeIsUnlocked)) {
+                        SVector3 s_PromptPos{};
+                        if (ZEntityRef s_PromptSp = s_ResolvePromptSpatial(s_Sub, s_PromptPos, nullptr)) {
+                            s_PromptSpatialByUnlockProbe.try_emplace(
+                                reinterpret_cast<uintptr_t>(s_CanStartRef.GetEntity()), PromptSpatialHit{s_PromptSp, s_PromptPos}
+                            );
+                        }
                     }
                 }
             }
@@ -1325,77 +1624,168 @@ void StealthHUD::RescanCollectibles() {
                 continue;
             }
 
-            const uint64_t s_EntityId = s_Type->m_nEntityID;
-            if (!s_SeenIds.insert(s_EntityId).second) {
-                continue;
+            if (s_SeenCollectiblePtrs.insert(s_EntPtr).second) {
+                s_RawHits.push_back({
+                    static_cast<int32_t>(s_Head), static_cast<int32_t>(i), s_Sub,
+                    s_HitColUI, s_HitUnlock, s_HitIsUnlocked, s_HitNotif, s_HitUnlockableUI
+                });
             }
+        }
+    }
 
-            ZEntityRef s_UnlockedProbeRef = s_HitIsUnlocked ? s_Sub : ZEntityRef{};
-            ZEntityRef s_DefRef = s_TryReadDefRef(s_Sub, s_HitUnlock, s_HitIsUnlocked, s_HitNotif);
-            TInterfaceRef<IBoolValue> s_InteractedRef{};
+    // Also inspect leaf dynamic entities (subCount == 0).
+    for (const auto& s_Leaf : s_LeafDynamicRoots) {
+        if (!s_Leaf || !s_Leaf.m_pObj || !s_Leaf.GetEntity() || reinterpret_cast<int64_t>(*s_Leaf.m_pObj) < 0) {
+            continue;
+        }
+        const auto* s_Type = s_Leaf->GetType();
+        if (!s_Type) {
+            continue;
+        }
+        const bool s_HitColUI = HasInterfaceTypeFast(s_Type, s_TypeColUI);
+        const bool s_HitUnlock = HasInterfaceTypeFast(s_Type, s_TypeUnlockCol);
+        const bool s_HitIsUnlocked = HasInterfaceTypeFast(s_Type, s_TypeIsUnlocked);
+        const bool s_HitNotif = HasInterfaceTypeFast(s_Type, s_TypeColNotif);
+        const bool s_HitUnlockableUI = s_TypeUnlockableUI && HasInterfaceTypeFast(s_Type, s_TypeUnlockableUI);
+        if (!s_HitColUI && !s_HitUnlock && !s_HitIsUnlocked && !s_HitNotif && !s_HitUnlockableUI) {
+            continue;
+        }
+        const uintptr_t s_EntPtr = reinterpret_cast<uintptr_t>(s_Leaf.GetEntity());
+        if (s_SeenCollectiblePtrs.insert(s_EntPtr).second) {
+            s_RawHits.push_back({-1, -1, s_Leaf, s_HitColUI, s_HitUnlock, s_HitIsUnlocked, s_HitNotif, s_HitUnlockableUI});
+        }
+    }
 
-            // Cache global definition -> ZCLIsCollectibleUnlocked probe even for non-spatial logic nodes
-            // so collectibles inside closed safes/containers always inherit live profile unlock state.
-            if (s_UnlockedProbeRef && s_DefRef && s_DefRef.GetEntity()) {
-                s_UnlockedProbeByDef.try_emplace(reinterpret_cast<uintptr_t>(s_DefRef.GetEntity()), s_UnlockedProbeRef);
-            }
+    // 3) Resolve metadata + 3D spatial anchor for every collectible hit via:
+    //    (a) ZUIPromptAspectBase -> m_uiProvider / m_canStart prompt anchor (Priority 4)
+    //    (b) Direct self / ancestor / owner / prefab child spatial (Priority 3 for ColUI, 2 for logic)
+    //    (c) Small prefab sibling scan (<= 128 sub-entities for spatial, <= 2048 for metadata)
+    //    (d) Exact STemplateEntityBlueprint::pinConnections / pinConnectionOverrides graph trace
+    //        across up to 4 ancestor template levels (catches inspectables like Pirate Grillz wired purely by pins!)
+    std::vector<TrackedCollectible> s_RawFound;
+    s_RawFound.reserve(s_RawHits.size());
+    size_t s_SkippedNonSpatial = 0;
 
-            // Locate 3D world spatial entity: self -> ancestors -> owner -> prefab root -> children -> siblings.
-            SVector3 s_WorldPos{};
-            ZEntityRef s_OriginFallback{};
-            ZEntityRef s_SpatialRef = FindBestSpatialEntity(s_Sub, s_WorldPos, &s_OriginFallback);
-            if (!s_SpatialRef) {
-                s_SpatialRef = FindBestSpatialEntity(s_Item.m_Root, s_WorldPos, &s_OriginFallback);
-            }
-            if (!s_SpatialRef && s_SubBp) {
-                s_SpatialRef = FindChildSpatialEntity(s_SubBp, s_Sub, s_WorldPos, &s_OriginFallback, 96);
-            }
+    for (const auto& s_Hit : s_RawHits) {
+        const ZEntityRef& s_Sub = s_Hit.m_Entity;
+        if (!s_Sub || !s_Sub.m_pObj || !s_Sub.GetEntity() || !s_Sub->GetType()) {
+            continue;
+        }
+        const auto* s_Type = s_Sub->GetType();
+        const uintptr_t s_EntPtr = reinterpret_cast<uintptr_t>(s_Sub.GetEntity());
+        const bool s_HasParentNode = s_Hit.m_NodeIdx >= 0 && static_cast<size_t>(s_Hit.m_NodeIdx) < s_Nodes.size();
+        IEntityBlueprintFactory* s_ParentFactory = s_HasParentNode ? s_Nodes[static_cast<size_t>(s_Hit.m_NodeIdx)].m_Factory : nullptr;
+        ZEntityRef s_ParentRoot = s_HasParentNode ? s_Nodes[static_cast<size_t>(s_Hit.m_NodeIdx)].m_Root : ZEntityRef{};
+        const uint64_t s_SubCount = s_ParentFactory ? s_ParentFactory->GetSubEntitiesCount() : 0;
+        IEntityBlueprintFactory* s_SubBp = (s_ParentFactory && s_Hit.m_SubIdx >= 0) ? s_ParentFactory->GetSubEntityBlueprint(s_Hit.m_SubIdx) : nullptr;
 
-            // ZInteractionUIProvider_Collectible::m_hasInteracted verified at offset 0x118 in v1.4.1.0.
-            if (s_HitColUI && SafeReadBoolInterfaceRefAt(s_Sub.GetEntity(), 0x118, &s_InteractedRef)) {
-                ZEntityRef s_InteractedEnt{};
-                if (SafeInterfaceRefToEntityRef(s_InteractedRef, &s_InteractedEnt) && s_InteractedEnt.GetEntity()) {
-                    if (!s_DefRef && HasInterfaceTypeFast(s_InteractedEnt->GetType(), s_TypeIsUnlocked)) {
-                        s_DefRef = s_TryReadDefRef(s_InteractedEnt, false, true, false);
-                    }
-                    if (!s_UnlockedProbeRef && HasInterfaceTypeFast(s_InteractedEnt->GetType(), s_TypeIsUnlocked)) {
-                        s_UnlockedProbeRef = s_InteractedEnt;
-                    }
+        ZEntityRef s_UnlockedProbeRef = s_Hit.m_HitIsUnlocked ? s_Sub : ZEntityRef{};
+        ZEntityRef s_DefRef = s_TryReadDefRef(s_Sub, s_Hit.m_HitUnlock, s_Hit.m_HitIsUnlocked, s_Hit.m_HitNotif);
+        TInterfaceRef<IBoolValue> s_InteractedRef{};
+
+        if (s_UnlockedProbeRef && s_DefRef && s_DefRef.GetEntity()) {
+            s_UnlockedProbeByDef.try_emplace(reinterpret_cast<uintptr_t>(s_DefRef.GetEntity()), s_UnlockedProbeRef);
+        }
+
+        // ZInteractionUIProvider_Collectible::m_hasInteracted verified at offset 0x118 in v1.4.1.0.
+        if (s_Hit.m_HitColUI && SafeReadBoolInterfaceRefAt(s_Sub.GetEntity(), 0x118, &s_InteractedRef)) {
+            ZEntityRef s_InteractedEnt{};
+            if (SafeInterfaceRefToEntityRef(s_InteractedRef, &s_InteractedEnt) && s_InteractedEnt.GetEntity()) {
+                if (!s_DefRef && HasInterfaceTypeFast(s_InteractedEnt->GetType(), s_TypeIsUnlocked)) {
+                    s_DefRef = s_TryReadDefRef(s_InteractedEnt, false, true, false);
+                }
+                if (!s_UnlockedProbeRef && HasInterfaceTypeFast(s_InteractedEnt->GetType(), s_TypeIsUnlocked)) {
+                    s_UnlockedProbeRef = s_InteractedEnt;
                 }
             }
+        }
 
-            // If inside a prefab/container (<= 2048 sub-entities), inspect siblings for spatial pos, unlock probe, and definition.
-            if (s_SubCount <= 2048 && (!s_SpatialRef || !s_UnlockedProbeRef || !s_DefRef || !s_InteractedRef.m_pInterfaceRef)) {
-                for (uint64_t j = 0; j < s_SubCount; ++j) {
-                    if (j == i) {
-                        continue;
+        SVector3 s_WorldPos{};
+        ZEntityRef s_OriginFallback{};
+        ZEntityRef s_SpatialRef{};
+        int s_SpatialPriority = 0;
+        const char* s_SpatialSource = "none";
+
+        auto s_ConsiderSpatial = [&](const ZEntityRef& p_Sp, const SVector3& p_Pos, int p_Priority, const char* p_Src) {
+            if (p_Sp && p_Priority > s_SpatialPriority) {
+                s_SpatialRef = p_Sp;
+                s_WorldPos = p_Pos;
+                s_SpatialPriority = p_Priority;
+                s_SpatialSource = p_Src;
+            }
+        };
+
+        // (a) Prompt aspect mapping indexed during BFS (highest precision: exact UI prompt / inspect anchor).
+        if (auto s_It = s_PromptSpatialByUiProvider.find(s_EntPtr); s_It != s_PromptSpatialByUiProvider.end()) {
+            s_ConsiderSpatial(s_It->second.m_SpatialRef, s_It->second.m_WorldPos, 4, "prompt-ui");
+        }
+        if (s_UnlockedProbeRef && s_UnlockedProbeRef.GetEntity()) {
+            if (auto s_It = s_PromptSpatialByUnlockProbe.find(reinterpret_cast<uintptr_t>(s_UnlockedProbeRef.GetEntity()));
+                s_It != s_PromptSpatialByUnlockProbe.end()) {
+                s_ConsiderSpatial(s_It->second.m_SpatialRef, s_It->second.m_WorldPos, 4, "prompt-canstart");
+            }
+        }
+
+        // (b) Direct spatial on self -> logical parents -> owner -> prefab root -> sub-children.
+        if (s_SpatialPriority < 3) {
+            SVector3 s_Pos{};
+            if (ZEntityRef s_Sp = FindBestSpatialEntity(s_Sub, s_Pos, &s_OriginFallback)) {
+                s_ConsiderSpatial(s_Sp, s_Pos, s_Hit.m_HitColUI ? 3 : 2, "direct");
+            }
+            else if (s_ParentRoot && s_SubCount <= 256) {
+                if (ZEntityRef s_RootSp = FindBestSpatialEntity(s_ParentRoot, s_Pos, &s_OriginFallback)) {
+                    s_ConsiderSpatial(s_RootSp, s_Pos, s_Hit.m_HitColUI ? 3 : 2, "root");
+                }
+            }
+            if (s_SpatialPriority < 2 && s_SubBp) {
+                if (ZEntityRef s_ChildSp = FindChildSpatialEntity(s_SubBp, s_Sub, s_Pos, &s_OriginFallback, 96)) {
+                    s_ConsiderSpatial(s_ChildSp, s_Pos, 2, "child");
+                }
+            }
+        }
+
+        // (c) Sibling inspection: metadata up to 2048 siblings, prompt-aspect / generic spatial only inside compact prefabs (<= 128 siblings)
+        // so we never accidentally latch onto an unrelated spatial prop in a massive brick.
+        if (s_ParentFactory && s_ParentRoot && s_SubCount > 0 && s_SubCount <= 2048
+            && (s_SpatialPriority < 3 || !s_UnlockedProbeRef || !s_DefRef || !s_InteractedRef.m_pInterfaceRef)) {
+            const bool s_AllowGenericSiblingSpatial = (s_SubCount <= 128);
+            for (uint64_t j = 0; j < s_SubCount; ++j) {
+                if (static_cast<int32_t>(j) == s_Hit.m_SubIdx) {
+                    continue;
+                }
+                ZEntityRef s_Sib = s_ParentFactory->GetSubEntity(s_ParentRoot.m_pObj, static_cast<int>(j));
+                if (!s_Sib || !s_Sib.m_pObj || !s_Sib.GetEntity() || reinterpret_cast<int64_t>(*s_Sib.m_pObj) < 0 || !s_Sib->GetType()) {
+                    continue;
+                }
+                const auto* s_SibType = s_Sib->GetType();
+                if (!s_UnlockedProbeRef && HasInterfaceTypeFast(s_SibType, s_TypeIsUnlocked)) {
+                    s_UnlockedProbeRef = s_Sib;
+                }
+                if (!s_InteractedRef.m_pInterfaceRef && HasInterfaceTypeFast(s_SibType, s_TypeColUI)) {
+                    SafeReadBoolInterfaceRefAt(s_Sib.GetEntity(), 0x118, &s_InteractedRef);
+                }
+                if (!s_DefRef) {
+                    const bool s_SibUnlock = HasInterfaceTypeFast(s_SibType, s_TypeUnlockCol);
+                    const bool s_SibIsUnl = HasInterfaceTypeFast(s_SibType, s_TypeIsUnlocked);
+                    const bool s_SibNotif = HasInterfaceTypeFast(s_SibType, s_TypeColNotif);
+                    if (s_SibUnlock || s_SibIsUnl || s_SibNotif) {
+                        s_DefRef = s_TryReadDefRef(s_Sib, s_SibUnlock, s_SibIsUnl, s_SibNotif);
                     }
-                    ZEntityRef s_Sib = s_Item.m_Factory->GetSubEntity(s_Item.m_Root.m_pObj, static_cast<int>(j));
-                    if (!s_Sib || !s_Sib.m_pObj || !s_Sib.GetEntity() || reinterpret_cast<int64_t>(*s_Sib.m_pObj) < 0 || !s_Sib->GetType()) {
-                        continue;
-                    }
-                    const auto* s_SibType = s_Sib->GetType();
-                    if (!s_UnlockedProbeRef && HasInterfaceTypeFast(s_SibType, s_TypeIsUnlocked)) {
-                        s_UnlockedProbeRef = s_Sib;
-                    }
-                    if (!s_InteractedRef.m_pInterfaceRef && HasInterfaceTypeFast(s_SibType, s_TypeColUI)) {
-                        SafeReadBoolInterfaceRefAt(s_Sib.GetEntity(), 0x118, &s_InteractedRef);
-                    }
-                    if (!s_DefRef) {
-                        const bool s_SibUnlock = HasInterfaceTypeFast(s_SibType, s_TypeUnlockCol);
-                        const bool s_SibIsUnl = HasInterfaceTypeFast(s_SibType, s_TypeIsUnlocked);
-                        const bool s_SibNotif = HasInterfaceTypeFast(s_SibType, s_TypeColNotif);
-                        if (s_SibUnlock || s_SibIsUnl || s_SibNotif) {
-                            s_DefRef = s_TryReadDefRef(s_Sib, s_SibUnlock, s_SibIsUnl, s_SibNotif);
+                }
+                if (s_AllowGenericSiblingSpatial && s_SpatialPriority < 3) {
+                    if ((s_TypeUIPromptBase && HasInterfaceTypeFast(s_SibType, s_TypeUIPromptBase))
+                        || (s_TypeInspectAspect && HasInterfaceTypeFast(s_SibType, s_TypeInspectAspect))) {
+                        SVector3 s_Pos{};
+                        if (ZEntityRef s_Sp = s_ResolvePromptSpatial(s_Sib, s_Pos, &s_OriginFallback)) {
+                            s_ConsiderSpatial(s_Sp, s_Pos, 3, "sibling-prompt");
                         }
                     }
-                    if (!s_SpatialRef) {
+                    else if (s_SpatialPriority < 2) {
                         if (auto* s_SibSp = s_Sib.QueryInterface<ZSpatialEntity>()) {
                             SVector3 s_Pos{};
                             if (SafeReadSpatialPos(s_SibSp, &s_Pos)) {
                                 if (IsReasonableWorldPos(s_Pos)) {
-                                    s_SpatialRef = s_Sib;
-                                    s_WorldPos = s_Pos;
+                                    s_ConsiderSpatial(s_Sib, s_Pos, 2, "sibling");
                                 }
                                 else if (!s_OriginFallback) {
                                     s_OriginFallback = s_Sib;
@@ -1405,103 +1795,283 @@ void StealthHUD::RescanCollectibles() {
                     }
                 }
             }
+        }
 
-            if (s_UnlockedProbeRef && s_DefRef && s_DefRef.GetEntity()) {
+        // (d) Exact STemplateEntityBlueprint pin graph tracing across up to 4 ancestor template levels.
+        // Follows pinConnections + local pinConnectionOverrides to locate the exact 3D interactable / prompt
+        // driving ZCLUnlockCollectible / ZCLIsCollectibleUnlocked (even in huge 5000+ entity bricks!).
+        if (s_HasParentNode && (s_SpatialPriority < 3 || !s_DefRef || !s_UnlockedProbeRef || !s_InteractedRef.m_pInterfaceRef)) {
+            int32_t s_CurNodeIdx = s_Hit.m_NodeIdx;
+            int32_t s_StartSubIdx = s_Hit.m_SubIdx;
+
+            for (int s_UpLevel = 0; s_UpLevel < 4 && s_CurNodeIdx >= 0 && s_StartSubIdx >= 0; ++s_UpLevel) {
+                const BfsNode& s_CurNode = s_Nodes[static_cast<size_t>(s_CurNodeIdx)];
+                if (s_CurNode.m_Factory && s_CurNode.m_Factory->IsTemplateEntityBlueprintFactory()) {
+                    const auto* s_Tbp = reinterpret_cast<ZTemplateEntityBlueprintFactory*>(s_CurNode.m_Factory)->m_pTemplateEntityBlueprint;
+                    const uint64_t s_LvlSubCount = s_CurNode.m_Factory->GetSubEntitiesCount();
+                    size_t s_PinCount = 0;
+                    size_t s_OvCount = 0;
+                    const bool s_PinsOk = SafeGetTemplatePinCounts(s_Tbp, &s_PinCount, &s_OvCount);
+
+                    if (s_PinsOk && (s_PinCount > 0 || s_OvCount > 0)) {
+                        std::queue<std::pair<int32_t, int>> s_PinQ;
+                        std::unordered_set<int32_t> s_PinVisited;
+                        s_PinQ.push({s_StartSubIdx, 0});
+                        s_PinVisited.insert(s_StartSubIdx);
+
+                        while (!s_PinQ.empty() && s_PinVisited.size() < 64) {
+                            auto [s_CurSub, s_Depth] = s_PinQ.front();
+                            s_PinQ.pop();
+                            if (s_Depth >= 5) {
+                                continue;
+                            }
+
+                            auto s_VisitNeighbor = [&](int32_t p_NbrIdx) {
+                                if (p_NbrIdx < 0 || static_cast<uint64_t>(p_NbrIdx) >= s_LvlSubCount) {
+                                    return;
+                                }
+                                if (!s_PinVisited.insert(p_NbrIdx).second) {
+                                    return;
+                                }
+
+                                ZEntityRef s_Nbr{};
+                                IEntityBlueprintFactory* s_NbrBp = nullptr;
+                                if (!SafeGetSubEntity(s_CurNode.m_Factory, s_CurNode.m_Root.m_pObj, p_NbrIdx, &s_Nbr, &s_NbrBp)) {
+                                    return;
+                                }
+                                const auto* s_NbrType = s_Nbr->GetType();
+
+                                // Harvest collectible metadata across pin-connected nodes too.
+                                if (!s_UnlockedProbeRef && HasInterfaceTypeFast(s_NbrType, s_TypeIsUnlocked)) {
+                                    s_UnlockedProbeRef = s_Nbr;
+                                }
+                                if (!s_InteractedRef.m_pInterfaceRef && HasInterfaceTypeFast(s_NbrType, s_TypeColUI)) {
+                                    SafeReadBoolInterfaceRefAt(s_Nbr.GetEntity(), 0x118, &s_InteractedRef);
+                                }
+                                if (!s_DefRef) {
+                                    const bool s_NU = HasInterfaceTypeFast(s_NbrType, s_TypeUnlockCol);
+                                    const bool s_NI = HasInterfaceTypeFast(s_NbrType, s_TypeIsUnlocked);
+                                    const bool s_NN = HasInterfaceTypeFast(s_NbrType, s_TypeColNotif);
+                                    if (s_NU || s_NI || s_NN) {
+                                        s_DefRef = s_TryReadDefRef(s_Nbr, s_NU, s_NI, s_NN);
+                                    }
+                                }
+
+                                // Check if this pin-connected node carries an exact prompt/inspect spatial or direct 3D spatial.
+                                const bool s_IsPrompt = (s_TypeUIPromptBase && HasInterfaceTypeFast(s_NbrType, s_TypeUIPromptBase))
+                                                        || (s_TypeInspectAspect && HasInterfaceTypeFast(s_NbrType, s_TypeInspectAspect));
+                                if (s_IsPrompt) {
+                                    SVector3 s_Pos{};
+                                    if (ZEntityRef s_Sp = s_ResolvePromptSpatial(s_Nbr, s_Pos, &s_OriginFallback)) {
+                                        s_ConsiderSpatial(s_Sp, s_Pos, 4, "pin-prompt");
+                                    }
+                                }
+                                else if (HasInterfaceTypeFast(s_NbrType, s_TypeColUI)) {
+                                    const uintptr_t s_NbrPtr = reinterpret_cast<uintptr_t>(s_Nbr.GetEntity());
+                                    if (auto s_It = s_PromptSpatialByUiProvider.find(s_NbrPtr); s_It != s_PromptSpatialByUiProvider.end()) {
+                                        s_ConsiderSpatial(s_It->second.m_SpatialRef, s_It->second.m_WorldPos, 4, "pin-colui");
+                                    }
+                                    else {
+                                        SVector3 s_Pos{};
+                                        if (ZEntityRef s_Sp = FindBestSpatialEntity(s_Nbr, s_Pos, &s_OriginFallback)) {
+                                            s_ConsiderSpatial(s_Sp, s_Pos, 3, "pin-colui");
+                                        }
+                                    }
+                                }
+                                else if (s_SpatialPriority < 3) {
+                                    SVector3 s_Pos{};
+                                    ZEntityRef s_Sp = FindBestSpatialEntity(s_Nbr, s_Pos, &s_OriginFallback);
+                                    if (!s_Sp && s_NbrBp) {
+                                        s_Sp = FindChildSpatialEntity(s_NbrBp, s_Nbr, s_Pos, &s_OriginFallback, 96);
+                                    }
+                                    if (s_Sp) {
+                                        // Only adopt spatial from a direct neighbor or close hop; prefer prompt aspects if found later.
+                                        s_ConsiderSpatial(s_Sp, s_Pos, (s_Depth <= 1) ? 3 : 2, "pin-spatial");
+                                    }
+                                }
+
+                                s_PinQ.push({p_NbrIdx, s_Depth + 1});
+                            };
+
+                            for (size_t p = 0; p < s_PinCount; ++p) {
+                                int32_t s_From = -1, s_To = -1;
+                                if (!SafeReadPinConnection(s_Tbp, p, &s_From, &s_To)) {
+                                    break;
+                                }
+                                if (s_To == s_CurSub) {
+                                    s_VisitNeighbor(s_From);
+                                }
+                                else if (s_From == s_CurSub) {
+                                    s_VisitNeighbor(s_To);
+                                }
+                            }
+
+                            for (size_t p = 0; p < s_OvCount; ++p) {
+                                int32_t s_FromIdx = -1, s_FromExt = -1, s_ToIdx = -1, s_ToExt = -1;
+                                if (!SafeReadPinOverride(s_Tbp, p, &s_FromIdx, &s_FromExt, &s_ToIdx, &s_ToExt)) {
+                                    break;
+                                }
+                                if (s_FromExt == -1 && s_ToExt == -1) {
+                                    if (s_ToIdx == s_CurSub) {
+                                        s_VisitNeighbor(s_FromIdx);
+                                    }
+                                    else if (s_FromIdx == s_CurSub) {
+                                        s_VisitNeighbor(s_ToIdx);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (s_SpatialPriority >= 3 && s_DefRef && s_UnlockedProbeRef) {
+                    break;
+                }
+                s_StartSubIdx = s_CurNode.m_IndexInParent;
+                s_CurNodeIdx = s_CurNode.m_ParentNode;
+            }
+        }
+
+        // Re-check prompt-canstart after sibling/pin tracing may have discovered s_UnlockedProbeRef.
+        if (s_UnlockedProbeRef && s_UnlockedProbeRef.GetEntity()) {
+            if (s_DefRef && s_DefRef.GetEntity()) {
                 s_UnlockedProbeByDef.try_emplace(reinterpret_cast<uintptr_t>(s_DefRef.GetEntity()), s_UnlockedProbeRef);
             }
-
-            const bool s_HasValidPos = static_cast<bool>(s_SpatialRef);
-            if (!s_SpatialRef && s_OriginFallback && (s_DefRef || s_HitColUI)) {
-                // Keep unplaced (0,0,0) safe/container collectible so UpdateCollectiblePositions activates it once positioned.
-                s_SpatialRef = s_OriginFallback;
-                s_WorldPos = SVector3(0.0f, 0.0f, 0.0f);
+            if (auto s_It = s_PromptSpatialByUnlockProbe.find(reinterpret_cast<uintptr_t>(s_UnlockedProbeRef.GetEntity()));
+                s_It != s_PromptSpatialByUnlockProbe.end()) {
+                s_ConsiderSpatial(s_It->second.m_SpatialRef, s_It->second.m_WorldPos, 4, "prompt-canstart");
             }
+        }
 
-            if (!s_SpatialRef) {
-                ++s_SkippedNonSpatial;
-                continue;
-            }
+        const bool s_HasValidPos = static_cast<bool>(s_SpatialRef);
+        if (!s_SpatialRef && s_OriginFallback && (s_DefRef || s_Hit.m_HitColUI)) {
+            // Keep unplaced (0,0,0) safe/container collectible so UpdateCollectiblePositions activates it once positioned.
+            s_SpatialRef = s_OriginFallback;
+            s_WorldPos = SVector3(0.0f, 0.0f, 0.0f);
+            s_SpatialSource = "origin-fallback";
+        }
 
-            TrackedCollectible s_Col;
-            s_Col.m_EntityId = s_EntityId;
-            s_Col.m_Entity = s_Sub;
-            s_Col.m_SpatialEntityRef = s_SpatialRef;
-            s_Col.m_WorldPos = s_WorldPos;
-            s_Col.m_HasSpatial = s_HasValidPos;
-            s_Col.m_ParentName = s_Item.m_ParentName;
-            s_Col.m_Name = s_ResolveSubName(s_Item.m_Factory, s_TemplateBp, s_AspectBp, i);
-            if (s_Col.m_Name.empty()) {
-                s_Col.m_Name = "(unnamed)";
-            }
-            if (s_TemplateBpFactory) {
-                s_Col.m_BlueprintSource = SafeZStringToStd(s_TemplateBpFactory->m_SourceResourceID);
-            }
-            s_Col.m_Interfaces = DescribeEntityInterfaces(s_Sub);
-
-            if (s_UnlockedProbeRef) {
-                if (auto* s_BoolIface = s_UnlockedProbeRef.QueryInterface<IBoolValue>()) {
-                    bool s_Unlocked = false;
-                    if (SafeReadBool(s_BoolIface, &s_Unlocked)) {
-                        s_Col.m_UnlockedProbeEntity = s_UnlockedProbeRef;
-                        s_Col.m_UnlockedIface = s_BoolIface;
-                        s_Col.m_HasUnlockedProbe = true;
-                        s_Col.m_IsUnlocked = s_Unlocked;
-                    }
-                }
-            }
-
-            if (SafeIsInterfaceRefValid(s_InteractedRef)) {
-                bool s_Interacted = false;
-                if (SafeReadBool(s_InteractedRef.m_pInterfaceRef, &s_Interacted)) {
-                    s_Col.m_InteractedRef = s_InteractedRef;
-                    s_Col.m_HasInteractedProbe = true;
-                    s_Col.m_HasInteracted = s_Interacted;
-                }
-            }
-
+        if (!s_SpatialRef) {
+            ++s_SkippedNonSpatial;
             if (s_DefRef && s_DefRef.GetEntity()) {
-                s_Col.m_DefinitionKey = reinterpret_cast<uintptr_t>(s_DefRef.GetEntity());
-                auto s_CatIt = s_CatalogByDef.find(s_Col.m_DefinitionKey);
-                if (s_CatIt != s_CatalogByDef.end()) {
-                    s_Col.m_Category = s_CatIt->second.m_Category;
-                    if (!s_CatIt->second.m_TitleRaw.empty()) {
-                        s_Col.m_DisplayTitle = s_CatIt->second.m_TitleRaw;
-                    }
-                    else {
-                        s_Col.m_DisplayTitle = s_CatIt->second.m_CatalogName;
-                    }
-                }
-                else {
-                    const char* s_RawPtr = nullptr;
-                    uint32_t s_RawLen = 0;
-                    if (SafeReadZStringViewAt(s_DefRef.GetEntity(), 0x38, &s_RawPtr, &s_RawLen)) {
-                        s_Col.m_DisplayTitle = SanitizeAsciiDisplay(std::string_view(s_RawPtr, s_RawLen));
-                    }
-                }
-            }
-
-            if (s_Col.m_Category == ECollectibleCategory::Other) {
-                s_Col.m_Category = ClassifyCollectible(
-                    s_Col.m_Name + " " + s_Col.m_DisplayTitle, s_Col.m_ParentName + " " + s_Col.m_BlueprintSource, s_Col.m_Interfaces, ""
+                const uintptr_t s_Dk = reinterpret_cast<uintptr_t>(s_DefRef.GetEntity());
+                auto s_CatIt = s_CatalogByDef.find(s_Dk);
+                const std::string s_Title = (s_CatIt != s_CatalogByDef.end() && !s_CatIt->second.m_TitleRaw.empty())
+                                                ? s_CatIt->second.m_TitleRaw
+                                                : (s_CatIt != s_CatalogByDef.end() ? s_CatIt->second.m_CatalogName : "?");
+                Logger::Info(
+                    "[StealthHUD]   [NON-SPATIAL] '{}' ifaces='{}' parent='{}' subCount={}",
+                    s_Title, DescribeEntityInterfaces(s_Sub),
+                    s_HasParentNode ? s_ResolveNodeParentName(s_Hit.m_NodeIdx) : "LeafDynamic",
+                    s_SubCount
                 );
             }
-
-            s_Col.m_EntityFlags = s_Sub->m_nEntityFlags;
-            const bool s_Activated = (s_Col.m_EntityFlags & static_cast<int16_t>(ZEntityImpl::EEntityFlags::ENTITYFLAG_ACTIVATED)) != 0;
-            const bool s_PreDeleted = (s_Col.m_EntityFlags & static_cast<int16_t>(ZEntityImpl::EEntityFlags::ENTITYFLAG_PREDELETED)) != 0;
-            s_Col.m_IsActive = s_Activated && !s_PreDeleted;
-
-            s_RawFound.push_back(std::move(s_Col));
+            continue;
         }
+
+        TrackedCollectible s_Col;
+        s_Col.m_EntityId = s_Type->m_nEntityID;
+        s_Col.m_EntityPtr = s_EntPtr;
+        s_Col.m_UnlockedProbePtr = (s_UnlockedProbeRef && s_UnlockedProbeRef.GetEntity())
+                                       ? reinterpret_cast<uintptr_t>(s_UnlockedProbeRef.GetEntity())
+                                       : 0;
+        s_Col.m_Entity = s_Sub;
+        s_Col.m_SpatialEntityRef = s_SpatialRef;
+        s_Col.m_WorldPos = s_WorldPos;
+        s_Col.m_HasSpatial = s_HasValidPos;
+        s_Col.m_SpatialPriority = s_HasValidPos ? s_SpatialPriority : 0;
+        s_Col.m_SpatialSource = s_SpatialSource;
+        s_Col.m_ParentName = s_HasParentNode ? s_ResolveNodeParentName(s_Hit.m_NodeIdx) : "DynamicEntity";
+        s_Col.m_Name = (s_ParentFactory && s_Hit.m_SubIdx >= 0) ? s_ResolveSubName(s_ParentFactory, static_cast<uint64_t>(s_Hit.m_SubIdx)) : "";
+        if (s_Col.m_Name.empty()) {
+            s_Col.m_Name = "(unnamed)";
+        }
+        if (s_ParentFactory && s_ParentFactory->IsTemplateEntityBlueprintFactory()) {
+            s_Col.m_BlueprintSource = SafeZStringToStd(reinterpret_cast<ZTemplateEntityBlueprintFactory*>(s_ParentFactory)->m_SourceResourceID);
+        }
+        s_Col.m_Interfaces = DescribeEntityInterfaces(s_Sub);
+
+        if (s_UnlockedProbeRef) {
+            if (auto* s_BoolIface = s_UnlockedProbeRef.QueryInterface<IBoolValue>()) {
+                bool s_Unlocked = false;
+                if (SafeReadBool(s_BoolIface, &s_Unlocked)) {
+                    s_Col.m_UnlockedProbeEntity = s_UnlockedProbeRef;
+                    s_Col.m_UnlockedIface = s_BoolIface;
+                    s_Col.m_HasUnlockedProbe = true;
+                    s_Col.m_IsUnlocked = s_Unlocked;
+                }
+            }
+        }
+
+        if (SafeIsInterfaceRefValid(s_InteractedRef)) {
+            bool s_Interacted = false;
+            if (SafeReadBool(s_InteractedRef.m_pInterfaceRef, &s_Interacted)) {
+                s_Col.m_InteractedRef = s_InteractedRef;
+                s_Col.m_HasInteractedProbe = true;
+                s_Col.m_HasInteracted = s_Interacted;
+            }
+        }
+
+        if (s_DefRef && s_DefRef.GetEntity()) {
+            s_Col.m_DefinitionKey = reinterpret_cast<uintptr_t>(s_DefRef.GetEntity());
+            auto s_CatIt = s_CatalogByDef.find(s_Col.m_DefinitionKey);
+            if (s_CatIt != s_CatalogByDef.end()) {
+                s_Col.m_Category = s_CatIt->second.m_Category;
+                if (!s_CatIt->second.m_TitleRaw.empty()) {
+                    s_Col.m_DisplayTitle = s_CatIt->second.m_TitleRaw;
+                }
+                else {
+                    s_Col.m_DisplayTitle = s_CatIt->second.m_CatalogName;
+                }
+            }
+            else {
+                const char* s_RawPtr = nullptr;
+                uint32_t s_RawLen = 0;
+                if (SafeReadZStringViewAt(s_DefRef.GetEntity(), 0x38, &s_RawPtr, &s_RawLen)) {
+                    s_Col.m_DisplayTitle = SanitizeAsciiDisplay(std::string_view(s_RawPtr, s_RawLen));
+                }
+            }
+        }
+
+        if (s_Col.m_Category == ECollectibleCategory::Other) {
+            s_Col.m_Category = ClassifyCollectible(
+                s_Col.m_Name + " " + s_Col.m_DisplayTitle, s_Col.m_ParentName + " " + s_Col.m_BlueprintSource, s_Col.m_Interfaces, ""
+            );
+        }
+
+        s_Col.m_EntityFlags = s_Sub->m_nEntityFlags;
+        const bool s_Activated = (s_Col.m_EntityFlags & static_cast<int16_t>(ZEntityImpl::EEntityFlags::ENTITYFLAG_ACTIVATED)) != 0;
+        const bool s_PreDeleted = (s_Col.m_EntityFlags & static_cast<int16_t>(ZEntityImpl::EEntityFlags::ENTITYFLAG_PREDELETED)) != 0;
+        s_Col.m_IsActive = s_Activated && !s_PreDeleted;
+
+        s_RawFound.push_back(std::move(s_Col));
     }
 
-    // 3) Deduplicate markers belonging to the same collectible prefab (same definition key or within 1.5m).
+    // 4) Deduplicate markers belonging to the same collectible prefab:
+    //    - NEVER merge two distinct non-zero definitions!
+    //    - ONLY merge by proximity when BOTH entries have valid 3D positions (prevents (0,0,0) collapse)!
+    //    - ALWAYS upgrade m_SpatialEntityRef / m_WorldPos / m_HasSpatial when a merged candidate has a real or higher-priority 3D anchor!
     for (auto& s_Cand : s_RawFound) {
         bool s_Merged = false;
         for (auto& s_Existing : m_TrackedCollectibles) {
+            if (s_Cand.m_DefinitionKey != 0 && s_Existing.m_DefinitionKey != 0 && s_Cand.m_DefinitionKey != s_Existing.m_DefinitionKey) {
+                continue;
+            }
             const bool s_SameDef = s_Cand.m_DefinitionKey != 0 && s_Cand.m_DefinitionKey == s_Existing.m_DefinitionKey;
-            const bool s_Close = Distance3D(s_Existing.m_WorldPos, s_Cand.m_WorldPos) < 1.5f;
+            const bool s_Close = s_Existing.m_HasSpatial && s_Cand.m_HasSpatial
+                                 && Distance3D(s_Existing.m_WorldPos, s_Cand.m_WorldPos) < 1.5f;
             if (s_SameDef || s_Close) {
+                if (s_Cand.m_HasSpatial && (!s_Existing.m_HasSpatial || s_Cand.m_SpatialPriority > s_Existing.m_SpatialPriority)) {
+                    s_Existing.m_SpatialEntityRef = s_Cand.m_SpatialEntityRef;
+                    s_Existing.m_WorldPos = s_Cand.m_WorldPos;
+                    s_Existing.m_HasSpatial = true;
+                    s_Existing.m_SpatialPriority = s_Cand.m_SpatialPriority;
+                    s_Existing.m_SpatialSource = s_Cand.m_SpatialSource;
+                }
+                else if (!s_Existing.m_SpatialEntityRef && s_Cand.m_SpatialEntityRef) {
+                    s_Existing.m_SpatialEntityRef = s_Cand.m_SpatialEntityRef;
+                }
+
                 if (s_Existing.m_Category == ECollectibleCategory::Other && s_Cand.m_Category != ECollectibleCategory::Other) {
                     s_Existing.m_Category = s_Cand.m_Category;
                 }
@@ -1513,6 +2083,7 @@ void StealthHUD::RescanCollectibles() {
                 }
                 if (!s_Existing.m_HasUnlockedProbe && s_Cand.m_HasUnlockedProbe) {
                     s_Existing.m_UnlockedProbeEntity = s_Cand.m_UnlockedProbeEntity;
+                    s_Existing.m_UnlockedProbePtr = s_Cand.m_UnlockedProbePtr;
                     s_Existing.m_UnlockedIface = s_Cand.m_UnlockedIface;
                     s_Existing.m_HasUnlockedProbe = true;
                     s_Existing.m_IsUnlocked = s_Cand.m_IsUnlocked;
@@ -1526,6 +2097,7 @@ void StealthHUD::RescanCollectibles() {
                     && s_Existing.m_Interfaces.find("ZInteractionUIProvider_Collectible") == std::string::npos) {
                     s_Existing.m_Entity = s_Cand.m_Entity;
                     s_Existing.m_EntityId = s_Cand.m_EntityId;
+                    s_Existing.m_EntityPtr = s_Cand.m_EntityPtr;
                     s_Existing.m_EntityFlags = s_Cand.m_EntityFlags;
                     s_Existing.m_IsActive = s_Cand.m_IsActive;
                     s_Existing.m_Interfaces = s_Cand.m_Interfaces + " + " + s_Existing.m_Interfaces;
@@ -1539,32 +2111,56 @@ void StealthHUD::RescanCollectibles() {
         }
     }
 
-    // 4) Cross-link any global/non-spatial ZCLIsCollectibleUnlocked probe onto matching tracked collectibles by definition key.
+    // 5) Cross-link any global/non-spatial ZCLIsCollectibleUnlocked probe onto matching tracked collectibles by definition key.
     for (auto& s_Col : m_TrackedCollectibles) {
-        if (s_Col.m_HasUnlockedProbe || s_Col.m_DefinitionKey == 0) {
-            continue;
-        }
-        auto s_It = s_UnlockedProbeByDef.find(s_Col.m_DefinitionKey);
-        if (s_It != s_UnlockedProbeByDef.end() && s_It->second && s_It->second.IsValid()) {
-            if (auto* s_BoolIface = s_It->second.QueryInterface<IBoolValue>()) {
-                bool s_Unlocked = false;
-                if (SafeReadBool(s_BoolIface, &s_Unlocked)) {
-                    s_Col.m_UnlockedProbeEntity = s_It->second;
-                    s_Col.m_UnlockedIface = s_BoolIface;
-                    s_Col.m_HasUnlockedProbe = true;
-                    s_Col.m_IsUnlocked = s_Unlocked;
+        if (!s_Col.m_HasUnlockedProbe && s_Col.m_DefinitionKey != 0) {
+            auto s_It = s_UnlockedProbeByDef.find(s_Col.m_DefinitionKey);
+            if (s_It != s_UnlockedProbeByDef.end() && s_It->second && s_It->second.IsValid()) {
+                if (auto* s_BoolIface = s_It->second.QueryInterface<IBoolValue>()) {
+                    bool s_Unlocked = false;
+                    if (SafeReadBool(s_BoolIface, &s_Unlocked)) {
+                        s_Col.m_UnlockedProbeEntity = s_It->second;
+                        s_Col.m_UnlockedProbePtr = reinterpret_cast<uintptr_t>(s_It->second.GetEntity());
+                        s_Col.m_UnlockedIface = s_BoolIface;
+                        s_Col.m_HasUnlockedProbe = true;
+                        s_Col.m_IsUnlocked = s_Unlocked;
+                    }
                 }
+            }
+        }
+        if (!s_Col.m_HasSpatial && s_Col.m_UnlockedProbePtr != 0) {
+            if (auto s_It = s_PromptSpatialByUnlockProbe.find(s_Col.m_UnlockedProbePtr); s_It != s_PromptSpatialByUnlockProbe.end()) {
+                s_Col.m_SpatialEntityRef = s_It->second.m_SpatialRef;
+                s_Col.m_WorldPos = s_It->second.m_WorldPos;
+                s_Col.m_HasSpatial = true;
+                s_Col.m_SpatialPriority = 4;
+                s_Col.m_SpatialSource = "prompt-canstart";
             }
         }
     }
 
     const double s_ScanMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s_ScanStart).count();
-    if (m_TrackedCollectibles.size() != m_LastLoggedCollectibleCount) {
+    if (m_TrackedCollectibles.size() != m_LastLoggedCollectibleCount || s_HitVisitCap) {
         m_LastLoggedCollectibleCount = m_TrackedCollectibles.size();
         Logger::Info(
-            "[StealthHUD] Collectible scan ({:.1f}ms): {} tracked, {} doors ({} catalog, {} nodes, {} non-spatial).",
-            s_ScanMs, m_TrackedCollectibles.size(), m_TrackedDoors.size(), s_CatalogByDef.size(), s_Steps, s_SkippedNonSpatial
+            "[StealthHUD] Collectible scan ({:.1f}ms): {} tracked, {} doors ({} catalog, {} nodes{}, {} non-spatial).",
+            s_ScanMs, m_TrackedCollectibles.size(), m_TrackedDoors.size(), s_CatalogByDef.size(), s_Steps,
+            s_HitVisitCap ? " CAP" : "", s_SkippedNonSpatial
         );
+        for (size_t idx = 0; idx < m_TrackedCollectibles.size(); ++idx) {
+            const auto& s_C = m_TrackedCollectibles[idx];
+            const bool s_ColDone = (s_C.m_HasUnlockedProbe && s_C.m_IsUnlocked) || (s_C.m_HasInteractedProbe && s_C.m_HasInteracted);
+            Logger::Info(
+                "[StealthHUD]   #{} [{}] '{}' spatial={} via={} pos=({:.1f},{:.1f},{:.1f}) collected={} active={}",
+                idx + 1, CategoryTag(s_C.m_Category),
+                !s_C.m_DisplayTitle.empty() ? s_C.m_DisplayTitle : s_C.m_Name,
+                s_C.m_HasSpatial ? "yes" : "NO",
+                s_C.m_SpatialSource,
+                s_C.m_WorldPos.x, s_C.m_WorldPos.y, s_C.m_WorldPos.z,
+                s_ColDone ? "yes" : "no",
+                s_C.m_IsActive ? "yes" : "no"
+            );
+        }
     }
 }
 
@@ -1586,7 +2182,8 @@ void StealthHUD::PollDynamicCollectibles() {
         ZEntityRef m_Root;
     };
     std::queue<DynItem> s_Queue;
-    std::unordered_set<uintptr_t> s_Visited;
+    std::unordered_set<BfsVisitKey, BfsVisitKeyHash> s_Visited;
+    std::vector<ZEntityRef> s_LeafRoots;
 
     for (const auto& s_Dyn : s_EntMgr->m_DynamicEntities) {
         ZEntityRef s_Root = s_Dyn.second.first;
@@ -1595,13 +2192,141 @@ void StealthHUD::PollDynamicCollectibles() {
             continue;
         }
         if (IEntityBlueprintFactory* s_Bp = s_Factory->GetBlueprint()) {
-            if (s_Visited.insert(reinterpret_cast<uintptr_t>(s_Root.GetEntity())).second) {
-                s_Queue.push({s_Bp, s_Root});
+            if (s_Bp->GetSubEntitiesCount() > 0) {
+                const BfsVisitKey s_Key{reinterpret_cast<uintptr_t>(s_Bp), reinterpret_cast<uintptr_t>(s_Root.GetEntity())};
+                if (s_Visited.insert(s_Key).second) {
+                    s_Queue.push({s_Bp, s_Root});
+                }
+            }
+            else {
+                s_LeafRoots.push_back(s_Root);
             }
         }
     }
 
-    constexpr size_t k_MaxDynSteps = 12000;
+    auto s_TryTrackDyn = [&](const ZEntityRef& p_Sub, IEntityBlueprintFactory* p_ParentFactory, const ZEntityRef& p_ParentRoot) {
+        if (!p_Sub || !p_Sub.m_pObj || !p_Sub.GetEntity() || reinterpret_cast<int64_t>(*p_Sub.m_pObj) < 0) {
+            return;
+        }
+        const auto* s_Type = p_Sub->GetType();
+        if (!s_Type) {
+            return;
+        }
+        const bool s_HitColUI = HasInterfaceTypeFast(s_Type, s_TypeColUI);
+        const bool s_HitUnlock = HasInterfaceTypeFast(s_Type, s_TypeUnlockCol);
+        const bool s_HitIsUnlocked = HasInterfaceTypeFast(s_Type, s_TypeIsUnlocked);
+        const bool s_HitNotif = HasInterfaceTypeFast(s_Type, s_TypeColNotif);
+        const bool s_HitUnlockableUI = s_TypeUnlockableUI && HasInterfaceTypeFast(s_Type, s_TypeUnlockableUI);
+        if (!s_HitColUI && !s_HitUnlock && !s_HitIsUnlocked && !s_HitNotif && !s_HitUnlockableUI) {
+            return;
+        }
+
+        const uintptr_t s_EntPtr = reinterpret_cast<uintptr_t>(p_Sub.GetEntity());
+        const uint64_t s_EntityId = s_Type->m_nEntityID;
+        for (const auto& s_Ex : m_TrackedCollectibles) {
+            if (s_Ex.m_EntityPtr == s_EntPtr || (s_EntityId != 0 && s_Ex.m_EntityId == s_EntityId)) {
+                return;
+            }
+        }
+
+        SVector3 s_WorldPos{};
+        ZEntityRef s_SpatialRef = FindBestSpatialEntity(p_Sub, s_WorldPos);
+        if (!s_SpatialRef && p_ParentRoot) {
+            s_SpatialRef = FindBestSpatialEntity(p_ParentRoot, s_WorldPos);
+        }
+        if (!s_SpatialRef && p_ParentFactory && p_ParentRoot) {
+            s_SpatialRef = FindChildSpatialEntity(p_ParentFactory, p_ParentRoot, s_WorldPos, nullptr, 96);
+        }
+        if (!s_SpatialRef) {
+            return;
+        }
+
+        ZEntityRef s_DefRef{};
+        int32_t s_ResIdx = -1;
+        const size_t s_DefOff = s_HitUnlock ? 0x18 : (s_HitIsUnlocked ? 0x20 : (s_HitNotif ? 0xF0 : 0));
+        if (s_DefOff != 0 && SafeReadResourceIndexAt(p_Sub.GetEntity(), s_DefOff, &s_ResIdx) && s_ResIdx >= 0) {
+            SafeReadZEntityRefFromResource(s_ResIdx, &s_DefRef);
+        }
+
+        TInterfaceRef<IBoolValue> s_InteractedRef{};
+        bool s_HasInteractedProbe = false;
+        bool s_HasInteracted = false;
+        if (s_HitColUI && SafeReadBoolInterfaceRefAt(p_Sub.GetEntity(), 0x118, &s_InteractedRef) && SafeIsInterfaceRefValid(s_InteractedRef)) {
+            if (SafeReadBool(s_InteractedRef.m_pInterfaceRef, &s_HasInteracted)) {
+                s_HasInteractedProbe = true;
+            }
+            ZEntityRef s_IntEnt{};
+            if (!s_DefRef && SafeInterfaceRefToEntityRef(s_InteractedRef, &s_IntEnt) && s_IntEnt.GetEntity()
+                && HasInterfaceTypeFast(s_IntEnt->GetType(), s_TypeIsUnlocked)) {
+                if (SafeReadResourceIndexAt(s_IntEnt.GetEntity(), 0x20, &s_ResIdx) && s_ResIdx >= 0) {
+                    SafeReadZEntityRefFromResource(s_ResIdx, &s_DefRef);
+                }
+            }
+        }
+
+        const uintptr_t s_DefKey = (s_DefRef && s_DefRef.GetEntity()) ? reinterpret_cast<uintptr_t>(s_DefRef.GetEntity()) : 0;
+
+        for (auto& s_Ex : m_TrackedCollectibles) {
+            if (s_DefKey != 0 && s_Ex.m_DefinitionKey != 0 && s_DefKey != s_Ex.m_DefinitionKey) {
+                continue;
+            }
+            const bool s_SameDef = s_DefKey != 0 && s_DefKey == s_Ex.m_DefinitionKey;
+            const bool s_Close = s_Ex.m_HasSpatial && Distance3D(s_Ex.m_WorldPos, s_WorldPos) < 1.5f;
+            if (s_SameDef || s_Close) {
+                if (!s_Ex.m_HasSpatial) {
+                    s_Ex.m_SpatialEntityRef = s_SpatialRef;
+                    s_Ex.m_WorldPos = s_WorldPos;
+                    s_Ex.m_HasSpatial = true;
+                    s_Ex.m_SpatialPriority = 3;
+                    s_Ex.m_SpatialSource = "dynamic-upgrade";
+                    m_PathUpdateAccumSec = 10.0;
+                    Logger::Info("[StealthHUD] Dynamic spatial acquired for [{}] '{}'.", CategoryTag(s_Ex.m_Category), s_Ex.m_DisplayTitle);
+                }
+                return;
+            }
+        }
+
+        TrackedCollectible s_Col;
+        s_Col.m_EntityId = s_EntityId;
+        s_Col.m_EntityPtr = s_EntPtr;
+        s_Col.m_Entity = p_Sub;
+        s_Col.m_SpatialEntityRef = s_SpatialRef;
+        s_Col.m_WorldPos = s_WorldPos;
+        s_Col.m_HasSpatial = true;
+        s_Col.m_SpatialPriority = 3;
+        s_Col.m_SpatialSource = "dynamic";
+        s_Col.m_ParentName = "DynamicEntity";
+        s_Col.m_Name = "(dynamic)";
+        s_Col.m_Interfaces = DescribeEntityInterfaces(p_Sub);
+        s_Col.m_DefinitionKey = s_DefKey;
+        if (s_HasInteractedProbe) {
+            s_Col.m_InteractedRef = s_InteractedRef;
+            s_Col.m_HasInteractedProbe = true;
+            s_Col.m_HasInteracted = s_HasInteracted;
+        }
+        if (s_DefRef && s_DefRef.GetEntity()) {
+            const char* s_RawPtr = nullptr;
+            uint32_t s_RawLen = 0;
+            if (SafeReadZStringViewAt(s_DefRef.GetEntity(), 0x38, &s_RawPtr, &s_RawLen)) {
+                s_Col.m_DisplayTitle = SanitizeAsciiDisplay(std::string_view(s_RawPtr, s_RawLen));
+            }
+        }
+        s_Col.m_Category = ClassifyCollectible(s_Col.m_DisplayTitle, s_Col.m_ParentName, s_Col.m_Interfaces, "");
+        s_Col.m_EntityFlags = p_Sub->m_nEntityFlags;
+        const bool s_Activated = (s_Col.m_EntityFlags & static_cast<int16_t>(ZEntityImpl::EEntityFlags::ENTITYFLAG_ACTIVATED)) != 0;
+        const bool s_PreDeleted = (s_Col.m_EntityFlags & static_cast<int16_t>(ZEntityImpl::EEntityFlags::ENTITYFLAG_PREDELETED)) != 0;
+        s_Col.m_IsActive = s_Activated && !s_PreDeleted;
+
+        Logger::Info("[StealthHUD] Dynamic collectible discovered: [{}] '{}'.", CategoryTag(s_Col.m_Category), s_Col.m_DisplayTitle);
+        m_TrackedCollectibles.push_back(std::move(s_Col));
+        m_PathUpdateAccumSec = 10.0;
+    };
+
+    for (const auto& s_Leaf : s_LeafRoots) {
+        s_TryTrackDyn(s_Leaf, nullptr, {});
+    }
+
+    constexpr size_t k_MaxDynSteps = 24000;
     size_t s_Steps = 0;
 
     while (!s_Queue.empty() && s_Steps < k_MaxDynSteps) {
@@ -1618,122 +2343,13 @@ void StealthHUD::PollDynamicCollectibles() {
             if (!s_Sub || !s_Sub.m_pObj || !s_Sub.GetEntity() || reinterpret_cast<int64_t>(*s_Sub.m_pObj) < 0) {
                 continue;
             }
-            const auto* s_Type = s_Sub->GetType();
-            if (!s_Type) {
-                continue;
-            }
-
             if (auto* s_SubBp = s_Item.m_Factory->GetSubEntityBlueprint(static_cast<int>(i)); s_SubBp && s_SubBp->GetSubEntitiesCount() > 0) {
-                if (s_Visited.insert(reinterpret_cast<uintptr_t>(s_Sub.GetEntity())).second) {
+                const BfsVisitKey s_Key{reinterpret_cast<uintptr_t>(s_SubBp), reinterpret_cast<uintptr_t>(s_Sub.GetEntity())};
+                if (s_Visited.insert(s_Key).second) {
                     s_Queue.push({s_SubBp, s_Sub});
                 }
             }
-
-            const bool s_HitColUI = HasInterfaceTypeFast(s_Type, s_TypeColUI);
-            const bool s_HitUnlock = HasInterfaceTypeFast(s_Type, s_TypeUnlockCol);
-            const bool s_HitIsUnlocked = HasInterfaceTypeFast(s_Type, s_TypeIsUnlocked);
-            const bool s_HitNotif = HasInterfaceTypeFast(s_Type, s_TypeColNotif);
-            const bool s_HitUnlockableUI = s_TypeUnlockableUI && HasInterfaceTypeFast(s_Type, s_TypeUnlockableUI);
-            if (!s_HitColUI && !s_HitUnlock && !s_HitIsUnlocked && !s_HitNotif && !s_HitUnlockableUI) {
-                continue;
-            }
-
-            const uint64_t s_EntityId = s_Type->m_nEntityID;
-            bool s_AlreadyTracked = false;
-            for (const auto& s_Ex : m_TrackedCollectibles) {
-                if (s_Ex.m_EntityId == s_EntityId) {
-                    s_AlreadyTracked = true;
-                    break;
-                }
-            }
-            if (s_AlreadyTracked) {
-                continue;
-            }
-
-            SVector3 s_WorldPos{};
-            ZEntityRef s_SpatialRef = FindBestSpatialEntity(s_Sub, s_WorldPos);
-            if (!s_SpatialRef) {
-                s_SpatialRef = FindBestSpatialEntity(s_Item.m_Root, s_WorldPos);
-            }
-            if (!s_SpatialRef) {
-                s_SpatialRef = FindChildSpatialEntity(s_Item.m_Factory, s_Item.m_Root, s_WorldPos, nullptr, 96);
-            }
-            if (!s_SpatialRef) {
-                continue;
-            }
-
-            // Skip if another tracked entry already covers this exact world position (<= 1.5m).
-            for (const auto& s_Ex : m_TrackedCollectibles) {
-                if (s_Ex.m_HasSpatial && Distance3D(s_Ex.m_WorldPos, s_WorldPos) < 1.5f) {
-                    s_AlreadyTracked = true;
-                    break;
-                }
-            }
-            if (s_AlreadyTracked) {
-                continue;
-            }
-
-            TrackedCollectible s_Col;
-            s_Col.m_EntityId = s_EntityId;
-            s_Col.m_Entity = s_Sub;
-            s_Col.m_SpatialEntityRef = s_SpatialRef;
-            s_Col.m_WorldPos = s_WorldPos;
-            s_Col.m_HasSpatial = true;
-            s_Col.m_ParentName = "DynamicEntity";
-            s_Col.m_Name = "(dynamic)";
-            s_Col.m_Interfaces = DescribeEntityInterfaces(s_Sub);
-
-            ZEntityRef s_DefRef{};
-            int32_t s_ResIdx = -1;
-            const size_t s_DefOff = s_HitUnlock ? 0x18 : (s_HitIsUnlocked ? 0x20 : (s_HitNotif ? 0xF0 : 0));
-            if (s_DefOff != 0 && SafeReadResourceIndexAt(s_Sub.GetEntity(), s_DefOff, &s_ResIdx) && s_ResIdx >= 0) {
-                SafeReadZEntityRefFromResource(s_ResIdx, &s_DefRef);
-            }
-
-            TInterfaceRef<IBoolValue> s_InteractedRef{};
-            if (s_HitColUI && SafeReadBoolInterfaceRefAt(s_Sub.GetEntity(), 0x118, &s_InteractedRef) && SafeIsInterfaceRefValid(s_InteractedRef)) {
-                bool s_Interacted = false;
-                if (SafeReadBool(s_InteractedRef.m_pInterfaceRef, &s_Interacted)) {
-                    s_Col.m_InteractedRef = s_InteractedRef;
-                    s_Col.m_HasInteractedProbe = true;
-                    s_Col.m_HasInteracted = s_Interacted;
-                }
-                ZEntityRef s_IntEnt{};
-                if (!s_DefRef && SafeInterfaceRefToEntityRef(s_InteractedRef, &s_IntEnt) && s_IntEnt.GetEntity()
-                    && HasInterfaceTypeFast(s_IntEnt->GetType(), s_TypeIsUnlocked)) {
-                    if (SafeReadResourceIndexAt(s_IntEnt.GetEntity(), 0x20, &s_ResIdx) && s_ResIdx >= 0) {
-                        SafeReadZEntityRefFromResource(s_ResIdx, &s_DefRef);
-                    }
-                }
-            }
-
-            if (s_DefRef && s_DefRef.GetEntity()) {
-                s_Col.m_DefinitionKey = reinterpret_cast<uintptr_t>(s_DefRef.GetEntity());
-                const char* s_RawPtr = nullptr;
-                uint32_t s_RawLen = 0;
-                if (SafeReadZStringViewAt(s_DefRef.GetEntity(), 0x38, &s_RawPtr, &s_RawLen)) {
-                    s_Col.m_DisplayTitle = SanitizeAsciiDisplay(std::string_view(s_RawPtr, s_RawLen));
-                }
-                for (const auto& s_Ex : m_TrackedCollectibles) {
-                    if (s_Ex.m_DefinitionKey != 0 && s_Ex.m_DefinitionKey == s_Col.m_DefinitionKey) {
-                        s_AlreadyTracked = true;
-                        break;
-                    }
-                }
-                if (s_AlreadyTracked) {
-                    continue;
-                }
-            }
-
-            s_Col.m_Category = ClassifyCollectible(s_Col.m_DisplayTitle, s_Col.m_ParentName, s_Col.m_Interfaces, "");
-            s_Col.m_EntityFlags = s_Sub->m_nEntityFlags;
-            const bool s_Activated = (s_Col.m_EntityFlags & static_cast<int16_t>(ZEntityImpl::EEntityFlags::ENTITYFLAG_ACTIVATED)) != 0;
-            const bool s_PreDeleted = (s_Col.m_EntityFlags & static_cast<int16_t>(ZEntityImpl::EEntityFlags::ENTITYFLAG_PREDELETED)) != 0;
-            s_Col.m_IsActive = s_Activated && !s_PreDeleted;
-
-            Logger::Info("[StealthHUD] Dynamic collectible discovered: [{}] '{}'.", CategoryTag(s_Col.m_Category), s_Col.m_DisplayTitle);
-            m_TrackedCollectibles.push_back(std::move(s_Col));
-            m_PathUpdateAccumSec = 10.0;
+            s_TryTrackDyn(s_Sub, s_Item.m_Factory, s_Item.m_Root);
         }
     }
 }
@@ -1855,16 +2471,15 @@ void StealthHUD::UpdateCollectiblePositions() {
             Logger::Info("[StealthHUD] Collectible collected: [{}] '{}'.", CategoryTag(s_C.m_Category), s_C.m_DisplayTitle);
         }
 
-        if (!s_C.m_Entity || !s_C.m_Entity.IsValid()) {
-            s_C.m_IsActive = false;
-            s_C.m_HasSpatial = false;
-            continue;
+        if (s_C.m_Entity && s_C.m_Entity.IsValid()) {
+            s_C.m_EntityFlags = s_C.m_Entity->m_nEntityFlags;
+            const bool s_Activated = (s_C.m_EntityFlags & static_cast<int16_t>(ZEntityImpl::EEntityFlags::ENTITYFLAG_ACTIVATED)) != 0;
+            const bool s_PreDeleted = (s_C.m_EntityFlags & static_cast<int16_t>(ZEntityImpl::EEntityFlags::ENTITYFLAG_PREDELETED)) != 0;
+            s_C.m_IsActive = s_Activated && !s_PreDeleted;
         }
-
-        s_C.m_EntityFlags = s_C.m_Entity->m_nEntityFlags;
-        const bool s_Activated = (s_C.m_EntityFlags & static_cast<int16_t>(ZEntityImpl::EEntityFlags::ENTITYFLAG_ACTIVATED)) != 0;
-        const bool s_PreDeleted = (s_C.m_EntityFlags & static_cast<int16_t>(ZEntityImpl::EEntityFlags::ENTITYFLAG_PREDELETED)) != 0;
-        s_C.m_IsActive = s_Activated && !s_PreDeleted;
+        else {
+            s_C.m_IsActive = false;
+        }
 
         if (s_C.m_SpatialEntityRef && s_C.m_SpatialEntityRef.IsValid()) {
             const int16_t s_SpFlags = s_C.m_SpatialEntityRef->m_nEntityFlags;
@@ -1878,6 +2493,9 @@ void StealthHUD::UpdateCollectiblePositions() {
                 s_C.m_WorldPos = s_Pos;
                 s_C.m_HasSpatial = true;
             }
+        }
+        else if (!s_C.m_Entity || !s_C.m_Entity.IsValid()) {
+            s_C.m_HasSpatial = false;
         }
     }
 }
@@ -2052,7 +2670,7 @@ void StealthHUD::PollProbesAndEvaluate(double /*p_DeltaSec*/) {
 
     for (const auto& s_C : m_TrackedCollectibles) {
         CollectibleMarkerSnapshot s_M;
-        s_M.m_EntityId = s_C.m_EntityId;
+        s_M.m_EntityId = (s_C.m_EntityPtr != 0) ? static_cast<uint64_t>(s_C.m_EntityPtr) : s_C.m_EntityId;
         s_M.m_Name = s_C.m_Name;
         s_M.m_DisplayTitle = s_C.m_DisplayTitle;
         s_M.m_ParentName = s_C.m_ParentName;

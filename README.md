@@ -31,7 +31,7 @@
   - **Mementos** — Violet
   - **Postcards** — Coral Orange
   - **Legacy Items** — Emerald
-- Scans static bricks, container/safe prefabs, and dynamically spawned entities (`EntityManager->m_DynamicEntities`) with global unlock-probe cross-linking so collectibles inside closed safes/containers are tracked reliably.
+- Full nested template/aspect scene traversal (`(factory, entity)` expansion), `ZUIPromptAspectBase` / `ZInspectObjectAspect` anchor indexing (`m_promptPosition`, `m_inspectAnchor`, `m_uiProvider`), and multi-level `STemplateEntityBlueprint` pin-graph tracing so standard pickups, inspect-only collectibles, and items inside closed safes/containers are all detected with exact 3D coordinates.
 - **Auto-hides immediately upon pickup** (`ZCLIsCollectibleUnlocked` + `ZInteractionUIProvider_Collectible::m_hasInteracted`) and skips already-collected items on your profile.
 - **Zero FPS impact during gameplay**: full-scene entity indexing runs only on checkpoint transitions or new area brick streaming.
 - Displays a live counter directly on the HUD pill (`Collectibles: X nearby / Y loaded`).
@@ -62,7 +62,7 @@
 Download the latest release from **[Nexus Mods](https://www.nexusmods.com/007firstlight/mods/276)** or **[GitHub Releases](https://github.com/April142521/007FirstLight-StealthHUD/releases)**:
 
 ### Option A: Standalone Package (Recommended)
-1. Download **`StealthHUD-v1.2.0-Standalone.zip`** (minimal runtime only — **no `Cheats.dll`** bundled).
+1. Download **`StealthHUD-v1.3.0-Standalone.zip`** (minimal runtime only — **no `Cheats.dll`** bundled).
 2. Extract it directly into your game root directory (e.g. `...\steamapps\common\007 First Light\`), confirming these files are placed inside `Retail\`:
    - `Retail\dinput8.dll`
    - `Retail\ZKntSdk.dll`
@@ -72,7 +72,7 @@ Download the latest release from **[Nexus Mods](https://www.nexusmods.com/007fir
 3. Launch the game normally via Steam.
 
 ### Option B: Plugin-Only Package (For existing ZKntSDK users)
-1. Download **`StealthHUD-v1.2.0-PluginOnly.zip`**.
+1. Download **`StealthHUD-v1.3.0-PluginOnly.zip`**.
 2. Copy `Retail\mods\StealthHUD.dll` into `<GameRoot>\Retail\mods\`.
 3. Add `[StealthHUD]` to `<GameRoot>\Retail\mods.ini` (UTF-8 without BOM).
 

@@ -119,6 +119,8 @@ class StealthHUD : public zknt::IPluginInterface {
 
     struct TrackedCollectible {
         uint64_t m_EntityId = 0;
+        uintptr_t m_EntityPtr = 0;
+        uintptr_t m_UnlockedProbePtr = 0;
         ZEntityRef m_Entity;
         ZEntityRef m_SpatialEntityRef;
         ZEntityRef m_UnlockedProbeEntity;
@@ -131,8 +133,10 @@ class StealthHUD : public zknt::IPluginInterface {
         std::string m_BlueprintSource;
         std::string m_Interfaces;
         std::string m_Properties;
+        std::string m_SpatialSource;
         ECollectibleCategory m_Category = ECollectibleCategory::Other;
         SVector3 m_WorldPos{0.0f, 0.0f, 0.0f};
+        int m_SpatialPriority = 0;
         bool m_HasSpatial = false;
         bool m_HasUnlockedProbe = false;
         bool m_IsUnlocked = false;
