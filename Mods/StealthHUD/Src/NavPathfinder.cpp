@@ -9,6 +9,7 @@
 #include <limits>
 #include <queue>
 #include <unordered_map>
+#include <unordered_set>
 
 #include <Glacier/ZPathfinder.hpp>
 #include <Logging.hpp>
@@ -16,7 +17,7 @@
 
 namespace {
     constexpr float k_NodeGridCell = 4.0f;
-    constexpr float k_SeamGridCell = 1.6f;
+    constexpr float k_SeamGridCell = 2.0f;
     constexpr float k_FloorLiftZ = 0.13f;
     constexpr size_t k_MaxNavMeshBytes = 64 * 1024 * 1024;
     constexpr size_t k_MaxAStarExpansions = 35000;
@@ -204,21 +205,43 @@ void NavPathfinder::Clear() {
         delete static_cast<SpatialHashMap*>(m_SpatialIndex);
         m_SpatialIndex = nullptr;
     }
+    m_LastTileFingerprint = 0;
     m_Stats = {};
 }
 
-bool NavPathfinder::RebuildFromPathfinder(ZPathfinder* p_Pathfinder) {
-    const auto s_Start = std::chrono::steady_clock::now();
-    Clear();
-
+bool NavPathfinder::RebuildFromPathfinder(ZPathfinder* p_Pathfinder, bool p_Force) {
     if (!p_Pathfinder) {
+        Clear();
         return false;
     }
 
     size_t s_MeshCount = 0;
     if (!SafeGetLoadedMeshCount(p_Pathfinder, &s_MeshCount) || s_MeshCount == 0) {
+        Clear();
         return false;
     }
+
+    // Compute fast fingerprint of loaded NavMesh resource pointers + sizes so moving/dynamic props
+    // that repeatedly trigger AddLoadedNavMesh without changing static tile sets don't cause frame hitches.
+    uint64_t s_Fingerprint = 1469598103934665603ULL ^ static_cast<uint64_t>(s_MeshCount);
+    for (size_t s_Mi = 0; s_Mi < s_MeshCount; ++s_Mi) {
+        RawLoadedMeshMeta s_Meta{};
+        if (!SafeReadLoadedMeshMeta(p_Pathfinder, s_Mi, &s_Meta)) {
+            continue;
+        }
+        s_Fingerprint ^= reinterpret_cast<uint64_t>(s_Meta.m_Data);
+        s_Fingerprint *= 1099511628211ULL;
+        s_Fingerprint ^= static_cast<uint64_t>(s_Meta.m_Size);
+        s_Fingerprint *= 1099511628211ULL;
+    }
+
+    if (!p_Force && !m_Nodes.empty() && s_Fingerprint == m_LastTileFingerprint) {
+        return true;
+    }
+
+    const auto s_Start = std::chrono::steady_clock::now();
+    Clear();
+    m_LastTileFingerprint = s_Fingerprint;
 
     struct TempAdj {
         uint32_t m_FromNode = 0;
@@ -438,78 +461,138 @@ bool NavPathfinder::RebuildFromPathfinder(ZPathfinder* p_Pathfinder) {
         return false;
     }
 
-    // Stitch boundary edges across separate loaded navmesh tiles (and portal seams).
+    // Stitch boundary edges across separate loaded navmesh tiles (and explicit portal seams)
+    // using true segment-overlap geometry so unequal-length neighboring tile edges stitch cleanly.
     size_t s_StitchedCount = 0;
     if (!s_BoundaryEdges.empty()) {
         std::unordered_map<NavCellKeyInternal, std::vector<uint32_t>, NavCellKeyInternalHash> s_SeamGrid;
-        s_SeamGrid.reserve(s_BoundaryEdges.size());
+        s_SeamGrid.reserve(s_BoundaryEdges.size() * 2);
 
-        auto s_ToSeamCell = [](const SVector3& p) -> NavCellKeyInternal {
-            return {
-                static_cast<int32_t>(std::floor(p.x / k_SeamGridCell)),
-                static_cast<int32_t>(std::floor(p.y / k_SeamGridCell)),
-                static_cast<int32_t>(std::floor(p.z / k_SeamGridCell)),
-            };
+        auto s_CellCoord = [](float v) -> int32_t {
+            return static_cast<int32_t>(std::floor(v / k_SeamGridCell));
         };
 
         for (uint32_t i = 0; i < static_cast<uint32_t>(s_BoundaryEdges.size()); ++i) {
-            s_SeamGrid[s_ToSeamCell(s_BoundaryEdges[i].m_Mid)].push_back(i);
+            const auto& s_E = s_BoundaryEdges[i];
+            const int32_t x0 = s_CellCoord(std::min(s_E.m_A.x, s_E.m_B.x) - 0.55f);
+            const int32_t x1 = s_CellCoord(std::max(s_E.m_A.x, s_E.m_B.x) + 0.55f);
+            const int32_t y0 = s_CellCoord(std::min(s_E.m_A.y, s_E.m_B.y) - 0.55f);
+            const int32_t y1 = s_CellCoord(std::max(s_E.m_A.y, s_E.m_B.y) + 0.55f);
+            const int32_t z0 = s_CellCoord(std::min(s_E.m_A.z, s_E.m_B.z) - 0.85f);
+            const int32_t z1 = s_CellCoord(std::max(s_E.m_A.z, s_E.m_B.z) + 0.85f);
+
+            int s_Inserted = 0;
+            for (int32_t cx = x0; cx <= x1 && s_Inserted < 64; ++cx) {
+                for (int32_t cy = y0; cy <= y1 && s_Inserted < 64; ++cy) {
+                    for (int32_t cz = z0; cz <= z1 && s_Inserted < 64; ++cz) {
+                        s_SeamGrid[{cx, cy, cz}].push_back(i);
+                        ++s_Inserted;
+                    }
+                }
+            }
         }
 
-        for (uint32_t i = 0; i < static_cast<uint32_t>(s_BoundaryEdges.size()); ++i) {
-            const auto& s_E1 = s_BoundaryEdges[i];
-            const auto s_C = s_ToSeamCell(s_E1.m_Mid);
+        std::unordered_set<uint64_t> s_TestedPairs;
+        std::unordered_set<uint64_t> s_StitchedNodePairs;
+        s_TestedPairs.reserve(s_BoundaryEdges.size() * 4);
 
-            for (int32_t dx = -1; dx <= 1; ++dx) {
-                for (int32_t dy = -1; dy <= 1; ++dy) {
-                    for (int32_t dz = -1; dz <= 1; ++dz) {
-                        auto s_It = s_SeamGrid.find({s_C.x + dx, s_C.y + dy, s_C.z + dz});
-                        if (s_It == s_SeamGrid.end()) {
-                            continue;
-                        }
-                        for (uint32_t j : s_It->second) {
-                            if (j <= i) {
-                                continue;
-                            }
-                            const auto& s_E2 = s_BoundaryEdges[j];
-                            if (s_E1.m_Node == s_E2.m_Node) {
-                                continue;
-                            }
-                            // Only stitch across different tiles (or explicit portal edges) to avoid punching through walls.
-                            if (s_E1.m_MeshIdx == s_E2.m_MeshIdx && !(s_E1.m_IsPortal && s_E2.m_IsPortal)) {
-                                continue;
-                            }
+        for (const auto& [s_Cell, s_Bucket] : s_SeamGrid) {
+            (void)s_Cell;
+            const size_t s_BSize = s_Bucket.size();
+            for (size_t bi = 0; bi < s_BSize; ++bi) {
+                const uint32_t i = s_Bucket[bi];
+                const auto& s_E1 = s_BoundaryEdges[i];
 
-                            const float s_Dz = std::fabs(s_E1.m_Mid.z - s_E2.m_Mid.z);
-                            if (s_Dz > 0.65f) {
-                                continue;
-                            }
-                            const float s_HorizSq = Dist2DSq(s_E1.m_Mid, s_E2.m_Mid);
-                            if (s_HorizSq > 1.35f * 1.35f) {
-                                continue;
-                            }
+                const float s_Dx1 = s_E1.m_B.x - s_E1.m_A.x;
+                const float s_Dy1 = s_E1.m_B.y - s_E1.m_A.y;
+                const float s_L1 = std::sqrt(s_Dx1 * s_Dx1 + s_Dy1 * s_Dy1);
+                if (s_L1 < 0.15f) {
+                    continue;
+                }
+                const float s_Ux1 = s_Dx1 / s_L1;
+                const float s_Uy1 = s_Dy1 / s_L1;
+                const float s_Nx1 = -s_Uy1;
+                const float s_Ny1 = s_Ux1;
 
-                            // Verify edges are roughly parallel / facing each other (dot of normalized 2D edge vectors).
-                            SVector3 s_D1{s_E1.m_B.x - s_E1.m_A.x, s_E1.m_B.y - s_E1.m_A.y, 0.0f};
-                            SVector3 s_D2{s_E2.m_B.x - s_E2.m_A.x, s_E2.m_B.y - s_E2.m_A.y, 0.0f};
-                            const float s_L1 = std::sqrt(s_D1.x * s_D1.x + s_D1.y * s_D1.y);
-                            const float s_L2 = std::sqrt(s_D2.x * s_D2.x + s_D2.y * s_D2.y);
-                            if (s_L1 < 0.1f || s_L2 < 0.1f) {
-                                continue;
-                            }
-                            const float s_AbsDot = std::fabs((s_D1.x * s_D2.x + s_D1.y * s_D2.y) / (s_L1 * s_L2));
-                            if (s_AbsDot < 0.72f) {
-                                continue;
-                            }
-
-                            // Use shorter edge (averaged in Z) as the shared stitched portal.
-                            const SVector3 s_PA = (s_E1.m_Len <= s_E2.m_Len) ? s_E1.m_A : s_E2.m_A;
-                            const SVector3 s_PB = (s_E1.m_Len <= s_E2.m_Len) ? s_E1.m_B : s_E2.m_B;
-                            s_AllAdjs.push_back({s_E1.m_Node, s_E2.m_Node, s_PA, s_PB, true});
-                            s_AllAdjs.push_back({s_E2.m_Node, s_E1.m_Node, s_PB, s_PA, true});
-                            ++s_StitchedCount;
-                        }
+                for (size_t bj = bi + 1; bj < s_BSize; ++bj) {
+                    const uint32_t j = s_Bucket[bj];
+                    const uint32_t s_Lo = std::min(i, j);
+                    const uint32_t s_Hi = std::max(i, j);
+                    const uint64_t s_PairKey = (static_cast<uint64_t>(s_Lo) << 32) | static_cast<uint64_t>(s_Hi);
+                    if (!s_TestedPairs.insert(s_PairKey).second) {
+                        continue;
                     }
+
+                    const auto& s_E2 = s_BoundaryEdges[j];
+                    if (s_E1.m_Node == s_E2.m_Node) {
+                        continue;
+                    }
+                    // Only stitch across different tiles (or explicit portal edges) to avoid punching through walls.
+                    if (s_E1.m_MeshIdx == s_E2.m_MeshIdx && !(s_E1.m_IsPortal && s_E2.m_IsPortal)) {
+                        continue;
+                    }
+
+                    const uint32_t s_NLo = std::min(s_E1.m_Node, s_E2.m_Node);
+                    const uint32_t s_NHi = std::max(s_E1.m_Node, s_E2.m_Node);
+                    const uint64_t s_NodeKey = (static_cast<uint64_t>(s_NLo) << 32) | static_cast<uint64_t>(s_NHi);
+                    if (s_StitchedNodePairs.count(s_NodeKey) != 0) {
+                        continue;
+                    }
+
+                    const float s_Dx2 = s_E2.m_B.x - s_E2.m_A.x;
+                    const float s_Dy2 = s_E2.m_B.y - s_E2.m_A.y;
+                    const float s_L2 = std::sqrt(s_Dx2 * s_Dx2 + s_Dy2 * s_Dy2);
+                    if (s_L2 < 0.15f) {
+                        continue;
+                    }
+                    const float s_AbsDot = std::fabs((s_Dx1 * s_Dx2 + s_Dy1 * s_Dy2) / (s_L1 * s_L2));
+                    if (s_AbsDot < 0.78f) {
+                        continue;
+                    }
+
+                    // Perpendicular 2D distance from E2 endpoints to E1's infinite line.
+                    const float s_PerpA = (s_E2.m_A.x - s_E1.m_A.x) * s_Nx1 + (s_E2.m_A.y - s_E1.m_A.y) * s_Ny1;
+                    const float s_PerpB = (s_E2.m_B.x - s_E1.m_A.x) * s_Nx1 + (s_E2.m_B.y - s_E1.m_A.y) * s_Ny1;
+                    if (std::min(std::fabs(s_PerpA), std::fabs(s_PerpB)) > 0.50f
+                        || std::fabs(0.5f * (s_PerpA + s_PerpB)) > 0.55f) {
+                        continue;
+                    }
+
+                    // 1D overlap interval along E1's tangent axis.
+                    const float s_TA = (s_E2.m_A.x - s_E1.m_A.x) * s_Ux1 + (s_E2.m_A.y - s_E1.m_A.y) * s_Uy1;
+                    const float s_TB = (s_E2.m_B.x - s_E1.m_A.x) * s_Ux1 + (s_E2.m_B.y - s_E1.m_A.y) * s_Uy1;
+                    const float s_OvStart = std::max(0.0f, std::min(s_TA, s_TB));
+                    const float s_OvEnd = std::min(s_L1, std::max(s_TA, s_TB));
+                    if (s_OvEnd - s_OvStart < 0.28f) {
+                        continue;
+                    }
+
+                    const float s_F0 = s_OvStart / s_L1;
+                    const float s_F1 = s_OvEnd / s_L1;
+                    const SVector3 s_P1A = Lerp3(s_E1.m_A, s_E1.m_B, s_F0);
+                    const SVector3 s_P1B = Lerp3(s_E1.m_A, s_E1.m_B, s_F1);
+
+                    SVector3 s_P2A = s_E2.m_A;
+                    SVector3 s_P2B = s_E2.m_B;
+                    const float s_TDiff = s_TB - s_TA;
+                    if (std::fabs(s_TDiff) > 1e-4f) {
+                        const float s_G0 = std::clamp((s_OvStart - s_TA) / s_TDiff, 0.0f, 1.0f);
+                        const float s_G1 = std::clamp((s_OvEnd - s_TA) / s_TDiff, 0.0f, 1.0f);
+                        s_P2A = Lerp3(s_E2.m_A, s_E2.m_B, s_G0);
+                        s_P2B = Lerp3(s_E2.m_A, s_E2.m_B, s_G1);
+                    }
+
+                    const float s_ZDiff = std::fabs(0.5f * (s_P1A.z + s_P1B.z) - 0.5f * (s_P2A.z + s_P2B.z));
+                    if (s_ZDiff > 0.85f) {
+                        continue;
+                    }
+
+                    const SVector3 s_PA = Lerp3(s_P1A, s_P2A, 0.5f);
+                    const SVector3 s_PB = Lerp3(s_P1B, s_P2B, 0.5f);
+                    s_StitchedNodePairs.insert(s_NodeKey);
+                    s_AllAdjs.push_back({s_E1.m_Node, s_E2.m_Node, s_PA, s_PB, true});
+                    s_AllAdjs.push_back({s_E2.m_Node, s_E1.m_Node, s_PB, s_PA, true});
+                    ++s_StitchedCount;
                 }
             }
         }
@@ -574,7 +657,7 @@ bool NavPathfinder::RebuildFromPathfinder(ZPathfinder* p_Pathfinder) {
     return true;
 }
 
-void NavPathfinder::SnapshotDynamicObstacles(ZPathfinder* p_Pathfinder, std::vector<DynamicObstacleOBB>& p_Out) const {
+void NavPathfinder::SnapshotDynamicObstacles(ZPathfinder* p_Pathfinder, std::vector<NavBlockedOBB>& p_Out) const {
     p_Out.clear();
     if (!p_Pathfinder) {
         return;
@@ -592,7 +675,7 @@ void NavPathfinder::SnapshotDynamicObstacles(ZPathfinder* p_Pathfinder, std::vec
             continue;
         }
 
-        // Only treat true physical impassable blockers as hard walls (skip soft AI avoidance/social zones).
+        // Only treat true physical impassable blockers as hard obstacles (skip soft AI avoidance/social zones).
         const bool s_IsImpassable = (s_Raw.m_Behavior == EPFObstacleBehavior::ePFOB_Impassible)
                                     || (s_Raw.m_Behavior == EPFObstacleBehavior::ePFOB_ImpassibleOrPenalty && (s_Raw.m_BlockerFlags & 1u) != 0);
         if (!s_IsImpassable) {
@@ -620,7 +703,7 @@ void NavPathfinder::SnapshotDynamicObstacles(ZPathfinder* p_Pathfinder, std::vec
         const float s_Ey = std::fabs(s_AX.y) * s_Half.x + std::fabs(s_AY.y) * s_Half.y + std::fabs(s_AZ.y) * s_Half.z;
         const float s_Ez = std::fabs(s_AX.z) * s_Half.x + std::fabs(s_AY.z) * s_Half.y + std::fabs(s_AZ.z) * s_Half.z;
 
-        DynamicObstacleOBB s_Obb{};
+        NavBlockedOBB s_Obb{};
         s_Obb.m_Center = s_Center;
         s_Obb.m_AxisX = s_AX;
         s_Obb.m_AxisY = s_AY;
@@ -628,26 +711,55 @@ void NavPathfinder::SnapshotDynamicObstacles(ZPathfinder* p_Pathfinder, std::vec
         s_Obb.m_HalfSize = s_Half;
         s_Obb.m_AabbMin = SVector3(s_Center.x - s_Ex, s_Center.y - s_Ey, s_Center.z - s_Ez);
         s_Obb.m_AabbMax = SVector3(s_Center.x + s_Ex, s_Center.y + s_Ey, s_Center.z + s_Ez);
+        s_Obb.m_PenaltyMeters = 220.0f;
+        s_Obb.m_IsLockedDoor = false;
         p_Out.push_back(s_Obb);
     }
 }
 
-bool NavPathfinder::PointInsideAnyObstacle(const SVector3& p_Pt, const std::vector<DynamicObstacleOBB>& p_Obstacles, float p_Margin) {
-    for (const auto& s_Obb : p_Obstacles) {
-        if (p_Pt.x < s_Obb.m_AabbMin.x - p_Margin || p_Pt.x > s_Obb.m_AabbMax.x + p_Margin
-            || p_Pt.y < s_Obb.m_AabbMin.y - p_Margin || p_Pt.y > s_Obb.m_AabbMax.y + p_Margin
-            || p_Pt.z < s_Obb.m_AabbMin.z - p_Margin || p_Pt.z > s_Obb.m_AabbMax.z + p_Margin) {
-            continue;
-        }
-        const SVector3 s_D = p_Pt - s_Obb.m_Center;
-        const float s_Lx = std::fabs(s_D.Dot(s_Obb.m_AxisX));
-        const float s_Ly = std::fabs(s_D.Dot(s_Obb.m_AxisY));
-        const float s_Lz = std::fabs(s_D.Dot(s_Obb.m_AxisZ));
-        if (s_Lx <= s_Obb.m_HalfSize.x + p_Margin && s_Ly <= s_Obb.m_HalfSize.y + p_Margin && s_Lz <= s_Obb.m_HalfSize.z + p_Margin) {
-            return true;
+bool NavPathfinder::PointInsideOBB(const SVector3& p_Pt, const NavBlockedOBB& p_Obb, float p_Margin) {
+    if (p_Pt.x < p_Obb.m_AabbMin.x - p_Margin || p_Pt.x > p_Obb.m_AabbMax.x + p_Margin
+        || p_Pt.y < p_Obb.m_AabbMin.y - p_Margin || p_Pt.y > p_Obb.m_AabbMax.y + p_Margin
+        || p_Pt.z < p_Obb.m_AabbMin.z - p_Margin || p_Pt.z > p_Obb.m_AabbMax.z + p_Margin) {
+        return false;
+    }
+    const SVector3 s_D = p_Pt - p_Obb.m_Center;
+    const float s_Lx = std::fabs(s_D.Dot(p_Obb.m_AxisX));
+    const float s_Ly = std::fabs(s_D.Dot(p_Obb.m_AxisY));
+    const float s_Lz = std::fabs(s_D.Dot(p_Obb.m_AxisZ));
+    return s_Lx <= p_Obb.m_HalfSize.x + p_Margin && s_Ly <= p_Obb.m_HalfSize.y + p_Margin && s_Lz <= p_Obb.m_HalfSize.z + p_Margin;
+}
+
+float NavPathfinder::EvaluateEdgeBlockerPenalty(
+    const SVector3& p_From,
+    const SVector3& p_Mid,
+    const SVector3& p_To,
+    const std::vector<NavBlockedOBB>& p_Blockers,
+    bool& p_OutHitLockedDoor
+) {
+    p_OutHitLockedDoor = false;
+    if (p_Blockers.empty()) {
+        return 0.0f;
+    }
+
+    const SVector3 s_Q1 = Lerp3(p_From, p_Mid, 0.55f);
+    const SVector3 s_Q2 = Lerp3(p_Mid, p_To, 0.45f);
+    float s_MaxPenalty = 0.0f;
+
+    for (const auto& s_Obb : p_Blockers) {
+        if (PointInsideOBB(p_Mid, s_Obb, 0.06f)
+            || PointInsideOBB(s_Q2, s_Obb, 0.04f)
+            || PointInsideOBB(s_Q1, s_Obb, 0.04f)
+            || PointInsideOBB(p_To, s_Obb, 0.0f)) {
+            if (s_Obb.m_PenaltyMeters > s_MaxPenalty) {
+                s_MaxPenalty = s_Obb.m_PenaltyMeters;
+            }
+            if (s_Obb.m_IsLockedDoor) {
+                p_OutHitLockedDoor = true;
+            }
         }
     }
-    return false;
+    return s_MaxPenalty;
 }
 
 bool NavPathfinder::PointInPolygon2D(const NavNode& p_Node, float p_X, float p_Y) const {
@@ -924,7 +1036,8 @@ NavPathResult NavPathfinder::ComputePath(
     ZPathfinder* p_Pathfinder,
     const SVector3& p_StartPos,
     const SVector3& p_GoalPos,
-    bool p_AvoidDynamicObstacles
+    bool p_AvoidDynamicObstacles,
+    const std::vector<NavBlockedOBB>& p_ExtraBlockers
 ) const {
     NavPathResult s_Result{};
     s_Result.m_GoalPos = p_GoalPos;
@@ -940,9 +1053,14 @@ NavPathResult NavPathfinder::ComputePath(
 
     const int32_t s_GoalNode = FindNearestNode(p_GoalPos, true, 14.0f);
 
-    std::vector<DynamicObstacleOBB> s_Obstacles;
-    if (p_AvoidDynamicObstacles && p_Pathfinder) {
-        SnapshotDynamicObstacles(p_Pathfinder, s_Obstacles);
+    std::vector<NavBlockedOBB> s_Blockers;
+    if (p_AvoidDynamicObstacles) {
+        if (p_Pathfinder) {
+            SnapshotDynamicObstacles(p_Pathfinder, s_Blockers);
+        }
+        if (!p_ExtraBlockers.empty()) {
+            s_Blockers.insert(s_Blockers.end(), p_ExtraBlockers.begin(), p_ExtraBlockers.end());
+        }
     }
 
     const uint32_t s_N = static_cast<uint32_t>(m_Nodes.size());
@@ -950,6 +1068,7 @@ NavPathResult NavPathfinder::ComputePath(
     std::vector<float> s_G(s_N, k_Inf);
     std::vector<int32_t> s_PrevNode(s_N, -1);
     std::vector<int32_t> s_PrevEdge(s_N, -1);
+    std::vector<uint8_t> s_PrevBlocked(s_N, 0);
     std::vector<uint8_t> s_Closed(s_N, 0);
 
     struct PQItem {
@@ -987,10 +1106,13 @@ NavPathResult NavPathfinder::ComputePath(
         s_Closed[s_Cur.node] = 1;
         ++s_Expansions;
 
-        const float s_DistToGoal = Dist3(m_Nodes[s_Cur.node].m_Center, p_GoalPos);
-        if (s_DistToGoal < s_BestPartialDist) {
-            s_BestPartialDist = s_DistToGoal;
-            s_BestPartialNode = s_Cur.node;
+        // Only prefer unblocked nodes as partial-path fallback endpoints.
+        if (s_G[s_Cur.node] < 140.0f) {
+            const float s_DistToGoal = Dist3(m_Nodes[s_Cur.node].m_Center, p_GoalPos);
+            if (s_DistToGoal < s_BestPartialDist) {
+                s_BestPartialDist = s_DistToGoal;
+                s_BestPartialNode = s_Cur.node;
+            }
         }
 
         if (s_GoalNode >= 0 && static_cast<int32_t>(s_Cur.node) == s_GoalNode) {
@@ -1006,19 +1128,22 @@ NavPathResult NavPathfinder::ComputePath(
                 continue;
             }
 
-            // Avoid blocked/locked dynamic physical obstacles (never block goal node itself so nearby items remain reachable).
-            if (!s_Obstacles.empty() && static_cast<int32_t>(s_Edge.m_ToNode) != s_GoalNode) {
-                if (PointInsideAnyObstacle(s_Edge.m_PortalMid, s_Obstacles, 0.05f)
-                    || PointInsideAnyObstacle(m_Nodes[s_Edge.m_ToNode].m_Center, s_Obstacles, 0.0f)) {
-                    continue;
-                }
+            // Apply high soft penalty to locked doors & dynamic blockers so open routes always win,
+            // while still finding the locked door cleanly when no unlocked route exists.
+            float s_Penalty = 0.0f;
+            bool s_HitDoor = false;
+            if (!s_Blockers.empty() && static_cast<int32_t>(s_Edge.m_ToNode) != s_GoalNode) {
+                s_Penalty = EvaluateEdgeBlockerPenalty(
+                    s_Node.m_Center, s_Edge.m_PortalMid, m_Nodes[s_Edge.m_ToNode].m_Center, s_Blockers, s_HitDoor
+                );
             }
 
-            const float s_TentG = s_G[s_Cur.node] + s_Edge.m_Cost;
+            const float s_TentG = s_G[s_Cur.node] + s_Edge.m_Cost + s_Penalty;
             if (s_TentG < s_G[s_Edge.m_ToNode]) {
                 s_G[s_Edge.m_ToNode] = s_TentG;
                 s_PrevNode[s_Edge.m_ToNode] = static_cast<int32_t>(s_Cur.node);
                 s_PrevEdge[s_Edge.m_ToNode] = static_cast<int32_t>(s_EdgeIdx);
+                s_PrevBlocked[s_Edge.m_ToNode] = (s_Penalty > 0.0f) ? (s_HitDoor ? 2 : 1) : 0;
                 s_Open.push({s_TentG + s_Heuristic(s_Edge.m_ToNode), s_Edge.m_ToNode});
             }
         }
@@ -1041,10 +1166,15 @@ NavPathResult NavPathfinder::ComputePath(
     std::reverse(s_NodeSeq.begin(), s_NodeSeq.end());
     std::reverse(s_EdgeSeq.begin(), s_EdgeSeq.end());
 
-    // Build consistently oriented (Left, Right) portals for the Funnel smoother.
+    // Build consistently oriented (Left, Right) portals for the Funnel smoother & locate first blocked edge if any.
     std::vector<std::pair<SVector3, SVector3>> s_Portals;
     s_Portals.reserve(s_EdgeSeq.size());
+    size_t s_FirstBlockedStep = static_cast<size_t>(-1);
     for (size_t i = 0; i < s_EdgeSeq.size(); ++i) {
+        if (s_FirstBlockedStep == static_cast<size_t>(-1) && s_PrevBlocked[s_NodeSeq[i + 1]] != 0) {
+            s_FirstBlockedStep = i;
+        }
+
         const auto& s_Edge = m_Edges[s_EdgeSeq[i]];
         const SVector3& s_FromCenter = m_Nodes[s_NodeSeq[i]].m_Center;
         const SVector3& s_ToCenter = m_Nodes[s_NodeSeq[i + 1]].m_Center;
@@ -1053,7 +1183,6 @@ NavPathResult NavPathfinder::ComputePath(
         SVector3 s_Right = s_Edge.m_PortalB;
 
         // Orient so s_Left is on the LEFT and s_Right is on the RIGHT when looking from s_FromCenter -> s_ToCenter.
-        // In XY plane (Z up), TriArea2D(from, right, left) > 0 when right is clockwise and left is counter-clockwise.
         const SVector3 s_Dir = s_ToCenter - s_FromCenter;
         const SVector3 s_Mid = s_Edge.m_PortalMid;
         const float s_CrossA = s_Dir.x * (s_Left.y - s_Mid.y) - s_Dir.y * (s_Left.x - s_Mid.x);
@@ -1073,28 +1202,58 @@ NavPathResult NavPathfinder::ComputePath(
         s_EndGround = SVector3(p_GoalPos.x, p_GoalPos.y, s_EndZ);
     }
 
-    std::vector<SVector3> s_RawSmooth;
-    SmoothPathFunnel(s_StartGround, s_EndGround, s_Portals, s_RawSmooth);
-
-    // Subdivide long segments gently (so sloped stairs/ramps stay close to floor) and lift by k_FloorLiftZ.
-    s_Result.m_Points.reserve(s_RawSmooth.size() * 2);
-    float s_TotalLen = 0.0f;
-    for (size_t i = 0; i < s_RawSmooth.size(); ++i) {
-        SVector3 s_P = s_RawSmooth[i];
-        s_P.z += k_FloorLiftZ;
-        if (i > 0) {
-            const SVector3 s_Prev = s_Result.m_Points.back();
-            const float s_SegLen = Dist3(s_Prev, s_P);
-            s_TotalLen += s_SegLen;
-            if (s_SegLen > 2.4f) {
-                const int s_Steps = std::min(16, static_cast<int>(std::ceil(s_SegLen / 1.8f)));
-                for (int s = 1; s < s_Steps; ++s) {
-                    const float t = static_cast<float>(s) / static_cast<float>(s_Steps);
-                    s_Result.m_Points.push_back(Lerp3(s_Prev, s_P, t));
+    auto s_BuildLiftedPoints = [](const std::vector<SVector3>& p_Raw, std::vector<SVector3>& p_Out, float& p_OutLen) {
+        p_Out.clear();
+        p_Out.reserve(p_Raw.size() * 2);
+        p_OutLen = 0.0f;
+        for (size_t i = 0; i < p_Raw.size(); ++i) {
+            SVector3 s_P = p_Raw[i];
+            s_P.z += k_FloorLiftZ;
+            if (i > 0) {
+                const SVector3 s_Prev = p_Out.back();
+                const float s_SegLen = Dist3(s_Prev, s_P);
+                p_OutLen += s_SegLen;
+                if (s_SegLen > 2.4f) {
+                    const int s_Steps = std::min(16, static_cast<int>(std::ceil(s_SegLen / 1.8f)));
+                    for (int s = 1; s < s_Steps; ++s) {
+                        const float t = static_cast<float>(s) / static_cast<float>(s_Steps);
+                        p_Out.push_back(Lerp3(s_Prev, s_P, t));
+                    }
                 }
             }
+            p_Out.push_back(s_P);
         }
-        s_Result.m_Points.push_back(s_P);
+    };
+
+    float s_TotalLen = 0.0f;
+    if (s_FirstBlockedStep != static_cast<size_t>(-1)) {
+        s_Result.m_CrossedLockedDoor = true;
+        const SVector3 s_BlockPt = m_Edges[s_EdgeSeq[s_FirstBlockedStep]].m_PortalMid;
+
+        std::vector<std::pair<SVector3, SVector3>> s_PrefixPortals(
+            s_Portals.begin(), s_Portals.begin() + static_cast<ptrdiff_t>(s_FirstBlockedStep)
+        );
+        std::vector<SVector3> s_RawPrefix;
+        SmoothPathFunnel(s_StartGround, s_BlockPt, s_PrefixPortals, s_RawPrefix);
+        float s_PrefixLen = 0.0f;
+        s_BuildLiftedPoints(s_RawPrefix, s_Result.m_Points, s_PrefixLen);
+
+        std::vector<std::pair<SVector3, SVector3>> s_TailPortals;
+        if (s_FirstBlockedStep + 1 < s_Portals.size()) {
+            s_TailPortals.assign(
+                s_Portals.begin() + static_cast<ptrdiff_t>(s_FirstBlockedStep + 1), s_Portals.end()
+            );
+        }
+        std::vector<SVector3> s_RawTail;
+        SmoothPathFunnel(s_BlockPt, s_EndGround, s_TailPortals, s_RawTail);
+        float s_TailLen = 0.0f;
+        s_BuildLiftedPoints(s_RawTail, s_Result.m_LockedTailPoints, s_TailLen);
+        s_TotalLen = s_PrefixLen + s_TailLen;
+    }
+    else {
+        std::vector<SVector3> s_RawSmooth;
+        SmoothPathFunnel(s_StartGround, s_EndGround, s_Portals, s_RawSmooth);
+        s_BuildLiftedPoints(s_RawSmooth, s_Result.m_Points, s_TotalLen);
     }
 
     const float s_Gap = Dist3(s_EndGround, p_GoalPos);

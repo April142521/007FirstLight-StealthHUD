@@ -142,6 +142,12 @@ class StealthHUD : public zknt::IPluginInterface {
         int16_t m_EntityFlags = 0;
     };
 
+    struct TrackedDoor {
+        uint64_t m_EntityId = 0;
+        ZEntityRef m_DoorEntity;
+        ZEntityRef m_SpatialRef;
+    };
+
     struct CollectibleMarkerSnapshot {
         uint64_t m_EntityId = 0;
         std::string m_Name;
@@ -153,6 +159,7 @@ class StealthHUD : public zknt::IPluginInterface {
         SVector3 m_WorldPos{0.0f, 0.0f, 0.0f};
         float m_Distance = 0.0f;
         bool m_HasSpatial = false;
+        bool m_HasDefinition = false;
         bool m_HasUnlockedProbe = false;
         bool m_IsUnlocked = false;
         bool m_HasInteractedProbe = false;
@@ -178,6 +185,7 @@ class StealthHUD : public zknt::IPluginInterface {
     struct GuidePathSnapshot {
         bool m_Valid = false;
         bool m_IsPartial = false;
+        bool m_CrossedLockedDoor = false;
         bool m_IsPinned = false;
         int32_t m_TargetIndex = 0;
         int32_t m_EligibleCount = 0;
@@ -190,6 +198,7 @@ class StealthHUD : public zknt::IPluginInterface {
         SVector3 m_PlayerPos{};
         SVector3 m_GoalPos{};
         std::vector<SVector3> m_Points;
+        std::vector<SVector3> m_LockedTailPoints;
         NavGraphStats m_NavStats{};
     };
 
@@ -233,10 +242,13 @@ class StealthHUD : public zknt::IPluginInterface {
     void ResetRunState(const char* p_Reason);
 
     void RescanCollectibles();
+    void PollDynamicCollectibles();
     void UpdateCollectiblePositions();
+    void SnapshotLockedDoors(std::vector<NavBlockedOBB>& p_Out) const;
     void UpdateGuidePath(const std::vector<CollectibleMarkerSnapshot>& p_ColSnaps);
     void ScanLoadedSceneEntities();
     bool CanDrawGameplayLive() const;
+    static bool IsCollectibleRemaining(const CollectibleMarkerSnapshot& p_Item);
 
     void DrawStealthOverlay(zknt::IImGuiRenderer* p_Renderer, const StealthSnapshot& p_Snap);
     void DrawCollectibleRadar(zknt::IImGuiRenderer* p_Renderer, const StealthSnapshot& p_Snap);
@@ -312,6 +324,7 @@ class StealthHUD : public zknt::IPluginInterface {
     bool m_GuidePathThroughWall = true;
     bool m_GuidePathAnimatedArrows = true;
     bool m_GuidePathAvoidObstacles = true;
+    bool m_GuidePathFocusNearby = true;
     float m_GuidePathOpacity = 0.85f;
     std::atomic<uint64_t> m_PinnedCollectibleId{0};
 
@@ -334,8 +347,11 @@ class StealthHUD : public zknt::IPluginInterface {
     // Game-thread state
     std::vector<ProbeEntry> m_Probes;
     std::vector<TrackedCollectible> m_TrackedCollectibles;
+    std::vector<TrackedDoor> m_TrackedDoors;
+    double m_DynamicScanAccumSec = 0.0;
     NavPathfinder m_NavPathfinder;
     bool m_NavGraphDirty = true;
+    bool m_ForceNavRebuild = false;
     double m_NavRebuildCooldownSec = 0.0;
     double m_PathUpdateAccumSec = 0.0;
     GuidePathSnapshot m_LiveGuidePath;

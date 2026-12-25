@@ -179,6 +179,31 @@ namespace {
         }
     }
 
+    bool SafeReadDoorLockInfo(
+        const void* p_DoorEntity,
+        uint8_t* p_OutState,
+        uint8_t* p_OutOpenDisabled,
+        SVector3* p_OutGlobalSize
+    ) noexcept {
+        if (!p_DoorEntity || !p_OutState || !p_OutOpenDisabled || !p_OutGlobalSize) {
+            return false;
+        }
+        __try {
+            const auto s_Base = reinterpret_cast<uintptr_t>(p_DoorEntity);
+            // Verified in 007FirstLight.exe v1.4.1.0:
+            //   ZDoorEntity::m_vGlobalSize    @ +0x140 (SVector3)
+            //   ZDoorEntity::m_isOpenDisabled @ +0x18F (uint8_t)
+            //   ZDoorEntity::DoorStateValue   @ +0x209 (uint8_t: 1/2/3/0x10=locked, 0x0F=disabled, 0=closed unlocked, 4..9=open)
+            *p_OutGlobalSize = *reinterpret_cast<const SVector3*>(s_Base + 0x140);
+            *p_OutOpenDisabled = *reinterpret_cast<const uint8_t*>(s_Base + 0x18F);
+            *p_OutState = *reinterpret_cast<const uint8_t*>(s_Base + 0x209);
+            return true;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
     bool SafeReadZStringViewAt(const void* p_Base, size_t p_Offset, const char** p_OutPtr, uint32_t* p_OutLen) noexcept {
         if (!p_Base || !p_OutPtr || !p_OutLen) {
             return false;
@@ -332,37 +357,79 @@ namespace {
         return s_MagSq > 0.0001f && s_MagSq < 1.0e10f;
     }
 
-    ZEntityRef FindBestSpatialEntity(const ZEntityRef& p_Entity, SVector3& p_OutPos) {
+    ZEntityRef FindBestSpatialEntity(const ZEntityRef& p_Entity, SVector3& p_OutPos, ZEntityRef* p_OutOriginFallback = nullptr) {
         if (!p_Entity) {
             return {};
         }
 
-        if (auto* s_Sp = p_Entity.QueryInterface<ZSpatialEntity>()) {
-            if (SafeReadSpatialPos(s_Sp, &p_OutPos) && IsReasonableWorldPos(p_OutPos)) {
-                return p_Entity;
+        auto s_CheckSp = [&](const ZEntityRef& p_Ref) -> bool {
+            if (auto* s_Sp = p_Ref.QueryInterface<ZSpatialEntity>()) {
+                SVector3 s_Pos{};
+                if (SafeReadSpatialPos(s_Sp, &s_Pos)) {
+                    if (IsReasonableWorldPos(s_Pos)) {
+                        p_OutPos = s_Pos;
+                        return true;
+                    }
+                    if (p_OutOriginFallback && !*p_OutOriginFallback) {
+                        *p_OutOriginFallback = p_Ref;
+                    }
+                }
             }
+            return false;
+        };
+
+        if (s_CheckSp(p_Entity)) {
+            return p_Entity;
         }
 
         ZEntityRef s_Cur = p_Entity.GetLogicalParent();
-        for (int s_Depth = 0; s_Depth < 10 && s_Cur; ++s_Depth) {
-            if (auto* s_Sp = s_Cur.QueryInterface<ZSpatialEntity>()) {
-                if (SafeReadSpatialPos(s_Sp, &p_OutPos) && IsReasonableWorldPos(p_OutPos)) {
-                    return s_Cur;
-                }
+        for (int s_Depth = 0; s_Depth < 16 && s_Cur; ++s_Depth) {
+            if (s_CheckSp(s_Cur)) {
+                return s_Cur;
             }
             s_Cur = s_Cur.GetLogicalParent();
         }
 
         ZEntityRef s_Owner = p_Entity.GetOwningEntity();
-        for (int s_Depth = 0; s_Depth < 4 && s_Owner; ++s_Depth) {
-            if (auto* s_Sp = s_Owner.QueryInterface<ZSpatialEntity>()) {
-                if (SafeReadSpatialPos(s_Sp, &p_OutPos) && IsReasonableWorldPos(p_OutPos)) {
-                    return s_Owner;
-                }
+        for (int s_Depth = 0; s_Depth < 8 && s_Owner; ++s_Depth) {
+            if (s_CheckSp(s_Owner)) {
+                return s_Owner;
             }
             s_Owner = s_Owner.GetLogicalParent();
         }
 
+        return {};
+    }
+
+    ZEntityRef FindChildSpatialEntity(
+        IEntityBlueprintFactory* p_Factory,
+        const ZEntityRef& p_Root,
+        SVector3& p_OutPos,
+        ZEntityRef* p_OutOriginFallback = nullptr,
+        uint64_t p_MaxScan = 96
+    ) {
+        if (!p_Factory || !p_Root || !p_Root.m_pObj) {
+            return {};
+        }
+        const uint64_t s_Count = std::min<uint64_t>(p_Factory->GetSubEntitiesCount(), p_MaxScan);
+        for (uint64_t i = 0; i < s_Count; ++i) {
+            ZEntityRef s_Child = p_Factory->GetSubEntity(p_Root.m_pObj, static_cast<int>(i));
+            if (!s_Child || !s_Child.m_pObj || !s_Child.GetEntity() || reinterpret_cast<int64_t>(*s_Child.m_pObj) < 0) {
+                continue;
+            }
+            if (auto* s_Sp = s_Child.QueryInterface<ZSpatialEntity>()) {
+                SVector3 s_Pos{};
+                if (SafeReadSpatialPos(s_Sp, &s_Pos)) {
+                    if (IsReasonableWorldPos(s_Pos)) {
+                        p_OutPos = s_Pos;
+                        return s_Child;
+                    }
+                    if (p_OutOriginFallback && !*p_OutOriginFallback) {
+                        *p_OutOriginFallback = s_Child;
+                    }
+                }
+            }
+        }
         return {};
     }
 
@@ -601,6 +668,7 @@ void StealthHUD::LoadSettings() {
     m_GuidePathThroughWall = GetSettingBool("guide", "through_wall", true);
     m_GuidePathAnimatedArrows = GetSettingBool("guide", "animated_arrows", true);
     m_GuidePathAvoidObstacles = GetSettingBool("guide", "avoid_obstacles", true);
+    m_GuidePathFocusNearby = GetSettingBool("guide", "focus_nearby", true);
     m_GuidePathOpacity = static_cast<float>(std::clamp(GetSettingDouble("guide", "opacity", 0.85), 0.2, 1.0));
 }
 
@@ -643,6 +711,7 @@ void StealthHUD::SaveSettings() {
     SetSettingBool("guide", "through_wall", m_GuidePathThroughWall);
     SetSettingBool("guide", "animated_arrows", m_GuidePathAnimatedArrows);
     SetSettingBool("guide", "avoid_obstacles", m_GuidePathAvoidObstacles);
+    SetSettingBool("guide", "focus_nearby", m_GuidePathFocusNearby);
     SetSettingDouble("guide", "opacity", m_GuidePathOpacity);
 }
 
@@ -711,6 +780,7 @@ void StealthHUD::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
 
     if (m_RequestNavRebuild.exchange(false, std::memory_order_acq_rel)) {
         m_NavGraphDirty = true;
+        m_ForceNavRebuild = true;
         m_NavRebuildCooldownSec = 0.0;
         m_PathUpdateAccumSec = 10.0;
     }
@@ -765,16 +835,27 @@ void StealthHUD::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
     if (m_CollectiblesDirty && m_CollectibleRescanCooldownSec <= 0.0 && (m_InPlayableMission || m_IsHub)) {
         m_CollectiblesDirty = false;
         m_CollectibleRescanCooldownSec = 2.5;
+        m_DynamicScanAccumSec = 0.0;
         RescanCollectibles();
         m_PathUpdateAccumSec = 10.0;
     }
 
-    if (m_GuidePathEnabled && (m_InPlayableMission || m_IsHub)) {
+    if ((m_InPlayableMission || m_IsHub) && (m_RadarEnabled || m_GuidePathEnabled)) {
+        m_DynamicScanAccumSec += s_RealDt;
+        if (m_DynamicScanAccumSec >= 2.0) {
+            m_DynamicScanAccumSec = 0.0;
+            PollDynamicCollectibles();
+        }
+    }
+
+    if (m_GuidePathEnabled && (m_InPlayableMission || m_IsHub) && (m_ForceNavRebuild || !m_TrackedCollectibles.empty())) {
         auto* s_Pf = SDK()->Globals()->Pathfinder;
         if (s_Pf && (m_NavGraphDirty || !m_NavPathfinder.HasGraph()) && m_NavRebuildCooldownSec <= 0.0) {
+            const bool s_Force = m_ForceNavRebuild;
             m_NavGraphDirty = false;
-            m_NavRebuildCooldownSec = 0.75;
-            m_NavPathfinder.RebuildFromPathfinder(s_Pf);
+            m_ForceNavRebuild = false;
+            m_NavRebuildCooldownSec = 2.0;
+            m_NavPathfinder.RebuildFromPathfinder(s_Pf, s_Force);
             m_PathUpdateAccumSec = 10.0;
         }
     }
@@ -996,6 +1077,7 @@ void StealthHUD::CleanupProbes() {
 void StealthHUD::RescanCollectibles() {
     const auto s_ScanStart = std::chrono::steady_clock::now();
     m_TrackedCollectibles.clear();
+    m_TrackedDoors.clear();
 
     auto* s_Sceneflow = SDK()->Globals()->GameSceneflowModule;
     auto* s_SceneCtx = s_Sceneflow ? s_Sceneflow->m_pEntitySceneContext : nullptr;
@@ -1013,6 +1095,7 @@ void StealthHUD::RescanCollectibles() {
     const STypeID* s_TypeIsUnlocked = s_TypeReg->GetTypeID("ZCLIsCollectibleUnlocked");
     const STypeID* s_TypeColNotif = s_TypeReg->GetTypeID("ZUITriggerCollectibleNotificationEntity");
     const STypeID* s_TypeColDef = s_TypeReg->GetTypeID("ZCollectibleDefinition");
+    const STypeID* s_TypeDoor = s_TypeReg->GetTypeID("ZDoorEntity");
     const STypeID* s_TypeUnlockableUI = m_RadarIncludeUnlockables ? s_TypeReg->GetTypeID("ZInteractionUIProvider_Unlockable") : nullptr;
 
     // 1) Build catalog lookup from global ZCollectibleDefinition entities (Cards_XX, Intel_XX, Memento_XX, Postcard_XX, Legacy_XX).
@@ -1101,7 +1184,7 @@ void StealthHUD::RescanCollectibles() {
         }
     };
 
-    // Enqueue DynamicBricks first, then MainBricks (mission world geometry + placed collectibles).
+    // Enqueue DynamicBricks, dynamically spawned EntityManager roots (e.g. safe/container contents), then MainBricks.
     for (const auto& s_Brick : s_SceneCtx->m_aDynamicBrickEntities) {
         if (!s_Brick.second) {
             continue;
@@ -1109,6 +1192,19 @@ void StealthHUD::RescanCollectibles() {
         auto s_It = s_SceneCtx->m_aDynamicBrickBlueprintFactories.find(s_Brick.first);
         if (s_It != s_SceneCtx->m_aDynamicBrickBlueprintFactories.end() && s_It->second) {
             s_EnqueueRoot(s_Brick.second, s_It->second, "DynamicBrick");
+        }
+    }
+
+    if (SDK()->Globals()->EntityManager) {
+        for (const auto& s_Dyn : SDK()->Globals()->EntityManager->m_DynamicEntities) {
+            ZEntityRef s_RootRef = s_Dyn.second.first;
+            auto* s_Factory = s_Dyn.second.second.GetResource();
+            if (!s_RootRef || !s_RootRef.m_pObj || !s_Factory) {
+                continue;
+            }
+            if (IEntityBlueprintFactory* s_Bp = s_Factory->GetBlueprint()) {
+                s_EnqueueRoot(s_RootRef.m_pObj, s_Bp, "DynamicEntity");
+            }
         }
     }
 
@@ -1163,6 +1259,8 @@ void StealthHUD::RescanCollectibles() {
 
     std::vector<TrackedCollectible> s_RawFound;
     std::unordered_set<uint64_t> s_SeenIds;
+    std::unordered_set<uint64_t> s_SeenDoorIds;
+    std::unordered_map<uintptr_t, ZEntityRef> s_UnlockedProbeByDef;
     constexpr size_t k_MaxVisited = 10000000;
     size_t s_Steps = 0;
     size_t s_SkippedNonSpatial = 0;
@@ -1204,6 +1302,18 @@ void StealthHUD::RescanCollectibles() {
                 }
             }
 
+            // Track ZDoorEntity instances in the exact same BFS pass for live locked-door routing avoidance.
+            if (s_TypeDoor && HasInterfaceTypeFast(s_Type, s_TypeDoor)) {
+                const uint64_t s_DoorId = s_Type->m_nEntityID;
+                if (s_SeenDoorIds.insert(s_DoorId).second) {
+                    SVector3 s_DoorPos{};
+                    ZEntityRef s_DoorSp = FindBestSpatialEntity(s_Sub, s_DoorPos);
+                    if (s_DoorSp) {
+                        m_TrackedDoors.push_back({s_DoorId, s_Sub, s_DoorSp});
+                    }
+                }
+            }
+
             // Ultra-fast STypeID pointer check (0 heap allocations for the 99.99% non-collectible nodes).
             const bool s_HitColUI = HasInterfaceTypeFast(s_Type, s_TypeColUI);
             const bool s_HitUnlock = HasInterfaceTypeFast(s_Type, s_TypeUnlockCol);
@@ -1220,16 +1330,26 @@ void StealthHUD::RescanCollectibles() {
                 continue;
             }
 
-            // Locate 3D world spatial entity: self -> ancestors -> owner -> prefab root -> prefab siblings.
-            SVector3 s_WorldPos{};
-            ZEntityRef s_SpatialRef = FindBestSpatialEntity(s_Sub, s_WorldPos);
-            if (!s_SpatialRef) {
-                s_SpatialRef = FindBestSpatialEntity(s_Item.m_Root, s_WorldPos);
-            }
-
             ZEntityRef s_UnlockedProbeRef = s_HitIsUnlocked ? s_Sub : ZEntityRef{};
             ZEntityRef s_DefRef = s_TryReadDefRef(s_Sub, s_HitUnlock, s_HitIsUnlocked, s_HitNotif);
             TInterfaceRef<IBoolValue> s_InteractedRef{};
+
+            // Cache global definition -> ZCLIsCollectibleUnlocked probe even for non-spatial logic nodes
+            // so collectibles inside closed safes/containers always inherit live profile unlock state.
+            if (s_UnlockedProbeRef && s_DefRef && s_DefRef.GetEntity()) {
+                s_UnlockedProbeByDef.try_emplace(reinterpret_cast<uintptr_t>(s_DefRef.GetEntity()), s_UnlockedProbeRef);
+            }
+
+            // Locate 3D world spatial entity: self -> ancestors -> owner -> prefab root -> children -> siblings.
+            SVector3 s_WorldPos{};
+            ZEntityRef s_OriginFallback{};
+            ZEntityRef s_SpatialRef = FindBestSpatialEntity(s_Sub, s_WorldPos, &s_OriginFallback);
+            if (!s_SpatialRef) {
+                s_SpatialRef = FindBestSpatialEntity(s_Item.m_Root, s_WorldPos, &s_OriginFallback);
+            }
+            if (!s_SpatialRef && s_SubBp) {
+                s_SpatialRef = FindChildSpatialEntity(s_SubBp, s_Sub, s_WorldPos, &s_OriginFallback, 96);
+            }
 
             // ZInteractionUIProvider_Collectible::m_hasInteracted verified at offset 0x118 in v1.4.1.0.
             if (s_HitColUI && SafeReadBoolInterfaceRefAt(s_Sub.GetEntity(), 0x118, &s_InteractedRef)) {
@@ -1244,8 +1364,8 @@ void StealthHUD::RescanCollectibles() {
                 }
             }
 
-            // If inside a prefab (<= 256 sub-entities), inspect siblings for spatial pos, unlock probe, and collectible definition.
-            if (s_SubCount <= 256 && (!s_SpatialRef || !s_UnlockedProbeRef || !s_DefRef || !s_InteractedRef.m_pInterfaceRef)) {
+            // If inside a prefab/container (<= 2048 sub-entities), inspect siblings for spatial pos, unlock probe, and definition.
+            if (s_SubCount <= 2048 && (!s_SpatialRef || !s_UnlockedProbeRef || !s_DefRef || !s_InteractedRef.m_pInterfaceRef)) {
                 for (uint64_t j = 0; j < s_SubCount; ++j) {
                     if (j == i) {
                         continue;
@@ -1272,13 +1392,29 @@ void StealthHUD::RescanCollectibles() {
                     if (!s_SpatialRef) {
                         if (auto* s_SibSp = s_Sib.QueryInterface<ZSpatialEntity>()) {
                             SVector3 s_Pos{};
-                            if (SafeReadSpatialPos(s_SibSp, &s_Pos) && IsReasonableWorldPos(s_Pos)) {
-                                s_SpatialRef = s_Sib;
-                                s_WorldPos = s_Pos;
+                            if (SafeReadSpatialPos(s_SibSp, &s_Pos)) {
+                                if (IsReasonableWorldPos(s_Pos)) {
+                                    s_SpatialRef = s_Sib;
+                                    s_WorldPos = s_Pos;
+                                }
+                                else if (!s_OriginFallback) {
+                                    s_OriginFallback = s_Sib;
+                                }
                             }
                         }
                     }
                 }
+            }
+
+            if (s_UnlockedProbeRef && s_DefRef && s_DefRef.GetEntity()) {
+                s_UnlockedProbeByDef.try_emplace(reinterpret_cast<uintptr_t>(s_DefRef.GetEntity()), s_UnlockedProbeRef);
+            }
+
+            const bool s_HasValidPos = static_cast<bool>(s_SpatialRef);
+            if (!s_SpatialRef && s_OriginFallback && (s_DefRef || s_HitColUI)) {
+                // Keep unplaced (0,0,0) safe/container collectible so UpdateCollectiblePositions activates it once positioned.
+                s_SpatialRef = s_OriginFallback;
+                s_WorldPos = SVector3(0.0f, 0.0f, 0.0f);
             }
 
             if (!s_SpatialRef) {
@@ -1291,7 +1427,7 @@ void StealthHUD::RescanCollectibles() {
             s_Col.m_Entity = s_Sub;
             s_Col.m_SpatialEntityRef = s_SpatialRef;
             s_Col.m_WorldPos = s_WorldPos;
-            s_Col.m_HasSpatial = true;
+            s_Col.m_HasSpatial = s_HasValidPos;
             s_Col.m_ParentName = s_Item.m_ParentName;
             s_Col.m_Name = s_ResolveSubName(s_Item.m_Factory, s_TemplateBp, s_AspectBp, i);
             if (s_Col.m_Name.empty()) {
@@ -1403,14 +1539,297 @@ void StealthHUD::RescanCollectibles() {
         }
     }
 
+    // 4) Cross-link any global/non-spatial ZCLIsCollectibleUnlocked probe onto matching tracked collectibles by definition key.
+    for (auto& s_Col : m_TrackedCollectibles) {
+        if (s_Col.m_HasUnlockedProbe || s_Col.m_DefinitionKey == 0) {
+            continue;
+        }
+        auto s_It = s_UnlockedProbeByDef.find(s_Col.m_DefinitionKey);
+        if (s_It != s_UnlockedProbeByDef.end() && s_It->second && s_It->second.IsValid()) {
+            if (auto* s_BoolIface = s_It->second.QueryInterface<IBoolValue>()) {
+                bool s_Unlocked = false;
+                if (SafeReadBool(s_BoolIface, &s_Unlocked)) {
+                    s_Col.m_UnlockedProbeEntity = s_It->second;
+                    s_Col.m_UnlockedIface = s_BoolIface;
+                    s_Col.m_HasUnlockedProbe = true;
+                    s_Col.m_IsUnlocked = s_Unlocked;
+                }
+            }
+        }
+    }
+
     const double s_ScanMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s_ScanStart).count();
     if (m_TrackedCollectibles.size() != m_LastLoggedCollectibleCount) {
         m_LastLoggedCollectibleCount = m_TrackedCollectibles.size();
         Logger::Info(
-            "[StealthHUD] Collectible scan ({:.1f}ms): {} tracked ({} catalog, {} nodes, {} non-spatial).",
-            s_ScanMs, m_TrackedCollectibles.size(), s_CatalogByDef.size(), s_Steps, s_SkippedNonSpatial
+            "[StealthHUD] Collectible scan ({:.1f}ms): {} tracked, {} doors ({} catalog, {} nodes, {} non-spatial).",
+            s_ScanMs, m_TrackedCollectibles.size(), m_TrackedDoors.size(), s_CatalogByDef.size(), s_Steps, s_SkippedNonSpatial
         );
     }
+}
+
+void StealthHUD::PollDynamicCollectibles() {
+    auto* s_EntMgr = SDK()->Globals()->EntityManager;
+    auto* s_TypeReg = (SDK()->Globals()->TypeRegistry && *SDK()->Globals()->TypeRegistry) ? *SDK()->Globals()->TypeRegistry : nullptr;
+    if (!s_EntMgr || !s_TypeReg) {
+        return;
+    }
+
+    const STypeID* s_TypeColUI = s_TypeReg->GetTypeID("ZInteractionUIProvider_Collectible");
+    const STypeID* s_TypeUnlockCol = s_TypeReg->GetTypeID("ZCLUnlockCollectible");
+    const STypeID* s_TypeIsUnlocked = s_TypeReg->GetTypeID("ZCLIsCollectibleUnlocked");
+    const STypeID* s_TypeColNotif = s_TypeReg->GetTypeID("ZUITriggerCollectibleNotificationEntity");
+    const STypeID* s_TypeUnlockableUI = m_RadarIncludeUnlockables ? s_TypeReg->GetTypeID("ZInteractionUIProvider_Unlockable") : nullptr;
+
+    struct DynItem {
+        IEntityBlueprintFactory* m_Factory = nullptr;
+        ZEntityRef m_Root;
+    };
+    std::queue<DynItem> s_Queue;
+    std::unordered_set<uintptr_t> s_Visited;
+
+    for (const auto& s_Dyn : s_EntMgr->m_DynamicEntities) {
+        ZEntityRef s_Root = s_Dyn.second.first;
+        auto* s_Factory = s_Dyn.second.second.GetResource();
+        if (!s_Root || !s_Root.m_pObj || !s_Root.GetEntity() || !s_Factory) {
+            continue;
+        }
+        if (IEntityBlueprintFactory* s_Bp = s_Factory->GetBlueprint()) {
+            if (s_Visited.insert(reinterpret_cast<uintptr_t>(s_Root.GetEntity())).second) {
+                s_Queue.push({s_Bp, s_Root});
+            }
+        }
+    }
+
+    constexpr size_t k_MaxDynSteps = 12000;
+    size_t s_Steps = 0;
+
+    while (!s_Queue.empty() && s_Steps < k_MaxDynSteps) {
+        DynItem s_Item = s_Queue.front();
+        s_Queue.pop();
+        if (!s_Item.m_Root || !s_Item.m_Factory) {
+            continue;
+        }
+
+        const uint64_t s_SubCount = s_Item.m_Factory->GetSubEntitiesCount();
+        for (uint64_t i = 0; i < s_SubCount && s_Steps < k_MaxDynSteps; ++i) {
+            ++s_Steps;
+            ZEntityRef s_Sub = s_Item.m_Factory->GetSubEntity(s_Item.m_Root.m_pObj, static_cast<int>(i));
+            if (!s_Sub || !s_Sub.m_pObj || !s_Sub.GetEntity() || reinterpret_cast<int64_t>(*s_Sub.m_pObj) < 0) {
+                continue;
+            }
+            const auto* s_Type = s_Sub->GetType();
+            if (!s_Type) {
+                continue;
+            }
+
+            if (auto* s_SubBp = s_Item.m_Factory->GetSubEntityBlueprint(static_cast<int>(i)); s_SubBp && s_SubBp->GetSubEntitiesCount() > 0) {
+                if (s_Visited.insert(reinterpret_cast<uintptr_t>(s_Sub.GetEntity())).second) {
+                    s_Queue.push({s_SubBp, s_Sub});
+                }
+            }
+
+            const bool s_HitColUI = HasInterfaceTypeFast(s_Type, s_TypeColUI);
+            const bool s_HitUnlock = HasInterfaceTypeFast(s_Type, s_TypeUnlockCol);
+            const bool s_HitIsUnlocked = HasInterfaceTypeFast(s_Type, s_TypeIsUnlocked);
+            const bool s_HitNotif = HasInterfaceTypeFast(s_Type, s_TypeColNotif);
+            const bool s_HitUnlockableUI = s_TypeUnlockableUI && HasInterfaceTypeFast(s_Type, s_TypeUnlockableUI);
+            if (!s_HitColUI && !s_HitUnlock && !s_HitIsUnlocked && !s_HitNotif && !s_HitUnlockableUI) {
+                continue;
+            }
+
+            const uint64_t s_EntityId = s_Type->m_nEntityID;
+            bool s_AlreadyTracked = false;
+            for (const auto& s_Ex : m_TrackedCollectibles) {
+                if (s_Ex.m_EntityId == s_EntityId) {
+                    s_AlreadyTracked = true;
+                    break;
+                }
+            }
+            if (s_AlreadyTracked) {
+                continue;
+            }
+
+            SVector3 s_WorldPos{};
+            ZEntityRef s_SpatialRef = FindBestSpatialEntity(s_Sub, s_WorldPos);
+            if (!s_SpatialRef) {
+                s_SpatialRef = FindBestSpatialEntity(s_Item.m_Root, s_WorldPos);
+            }
+            if (!s_SpatialRef) {
+                s_SpatialRef = FindChildSpatialEntity(s_Item.m_Factory, s_Item.m_Root, s_WorldPos, nullptr, 96);
+            }
+            if (!s_SpatialRef) {
+                continue;
+            }
+
+            // Skip if another tracked entry already covers this exact world position (<= 1.5m).
+            for (const auto& s_Ex : m_TrackedCollectibles) {
+                if (s_Ex.m_HasSpatial && Distance3D(s_Ex.m_WorldPos, s_WorldPos) < 1.5f) {
+                    s_AlreadyTracked = true;
+                    break;
+                }
+            }
+            if (s_AlreadyTracked) {
+                continue;
+            }
+
+            TrackedCollectible s_Col;
+            s_Col.m_EntityId = s_EntityId;
+            s_Col.m_Entity = s_Sub;
+            s_Col.m_SpatialEntityRef = s_SpatialRef;
+            s_Col.m_WorldPos = s_WorldPos;
+            s_Col.m_HasSpatial = true;
+            s_Col.m_ParentName = "DynamicEntity";
+            s_Col.m_Name = "(dynamic)";
+            s_Col.m_Interfaces = DescribeEntityInterfaces(s_Sub);
+
+            ZEntityRef s_DefRef{};
+            int32_t s_ResIdx = -1;
+            const size_t s_DefOff = s_HitUnlock ? 0x18 : (s_HitIsUnlocked ? 0x20 : (s_HitNotif ? 0xF0 : 0));
+            if (s_DefOff != 0 && SafeReadResourceIndexAt(s_Sub.GetEntity(), s_DefOff, &s_ResIdx) && s_ResIdx >= 0) {
+                SafeReadZEntityRefFromResource(s_ResIdx, &s_DefRef);
+            }
+
+            TInterfaceRef<IBoolValue> s_InteractedRef{};
+            if (s_HitColUI && SafeReadBoolInterfaceRefAt(s_Sub.GetEntity(), 0x118, &s_InteractedRef) && SafeIsInterfaceRefValid(s_InteractedRef)) {
+                bool s_Interacted = false;
+                if (SafeReadBool(s_InteractedRef.m_pInterfaceRef, &s_Interacted)) {
+                    s_Col.m_InteractedRef = s_InteractedRef;
+                    s_Col.m_HasInteractedProbe = true;
+                    s_Col.m_HasInteracted = s_Interacted;
+                }
+                ZEntityRef s_IntEnt{};
+                if (!s_DefRef && SafeInterfaceRefToEntityRef(s_InteractedRef, &s_IntEnt) && s_IntEnt.GetEntity()
+                    && HasInterfaceTypeFast(s_IntEnt->GetType(), s_TypeIsUnlocked)) {
+                    if (SafeReadResourceIndexAt(s_IntEnt.GetEntity(), 0x20, &s_ResIdx) && s_ResIdx >= 0) {
+                        SafeReadZEntityRefFromResource(s_ResIdx, &s_DefRef);
+                    }
+                }
+            }
+
+            if (s_DefRef && s_DefRef.GetEntity()) {
+                s_Col.m_DefinitionKey = reinterpret_cast<uintptr_t>(s_DefRef.GetEntity());
+                const char* s_RawPtr = nullptr;
+                uint32_t s_RawLen = 0;
+                if (SafeReadZStringViewAt(s_DefRef.GetEntity(), 0x38, &s_RawPtr, &s_RawLen)) {
+                    s_Col.m_DisplayTitle = SanitizeAsciiDisplay(std::string_view(s_RawPtr, s_RawLen));
+                }
+                for (const auto& s_Ex : m_TrackedCollectibles) {
+                    if (s_Ex.m_DefinitionKey != 0 && s_Ex.m_DefinitionKey == s_Col.m_DefinitionKey) {
+                        s_AlreadyTracked = true;
+                        break;
+                    }
+                }
+                if (s_AlreadyTracked) {
+                    continue;
+                }
+            }
+
+            s_Col.m_Category = ClassifyCollectible(s_Col.m_DisplayTitle, s_Col.m_ParentName, s_Col.m_Interfaces, "");
+            s_Col.m_EntityFlags = s_Sub->m_nEntityFlags;
+            const bool s_Activated = (s_Col.m_EntityFlags & static_cast<int16_t>(ZEntityImpl::EEntityFlags::ENTITYFLAG_ACTIVATED)) != 0;
+            const bool s_PreDeleted = (s_Col.m_EntityFlags & static_cast<int16_t>(ZEntityImpl::EEntityFlags::ENTITYFLAG_PREDELETED)) != 0;
+            s_Col.m_IsActive = s_Activated && !s_PreDeleted;
+
+            Logger::Info("[StealthHUD] Dynamic collectible discovered: [{}] '{}'.", CategoryTag(s_Col.m_Category), s_Col.m_DisplayTitle);
+            m_TrackedCollectibles.push_back(std::move(s_Col));
+            m_PathUpdateAccumSec = 10.0;
+        }
+    }
+}
+
+void StealthHUD::SnapshotLockedDoors(std::vector<NavBlockedOBB>& p_Out) const {
+    p_Out.clear();
+    if (m_TrackedDoors.empty()) {
+        return;
+    }
+
+    p_Out.reserve(m_TrackedDoors.size() / 2 + 8);
+    for (const auto& s_Door : m_TrackedDoors) {
+        if (!s_Door.m_DoorEntity || !s_Door.m_DoorEntity.IsValid() || !s_Door.m_SpatialRef || !s_Door.m_SpatialRef.IsValid()) {
+            continue;
+        }
+
+        uint8_t s_State = 0;
+        uint8_t s_OpenDisabled = 0;
+        SVector3 s_GlobalSize(1.2f, 0.35f, 2.2f);
+        if (!SafeReadDoorLockInfo(s_Door.m_DoorEntity.GetEntity(), &s_State, &s_OpenDisabled, &s_GlobalSize)) {
+            continue;
+        }
+
+        // Verified in 007FirstLight.exe v1.4.1.0:
+        //   Locked = (1, 2, 3, 0x10), Disabled = (0x0F), OpenDisabled = (m_isOpenDisabled != 0)
+        //   Unlocked closed = 0, Open/broken = 4..9
+        const bool s_IsBlocked = (s_State == 1 || s_State == 2 || s_State == 3 || s_State == 0x0F || s_State == 0x10 || s_OpenDisabled != 0);
+        if (!s_IsBlocked) {
+            continue;
+        }
+
+        auto* s_Spatial = s_Door.m_SpatialRef.QueryInterface<ZSpatialEntity>();
+        SMatrix s_Mat{};
+        if (!s_Spatial || !SafeReadSpatialMatrix(s_Spatial, &s_Mat)) {
+            continue;
+        }
+
+        SVector3 s_Origin(s_Mat.Trans.x, s_Mat.Trans.y, s_Mat.Trans.z);
+        if (!IsReasonableWorldPos(s_Origin)) {
+            continue;
+        }
+
+        SVector3 s_AX(s_Mat.XAxis.x, s_Mat.XAxis.y, s_Mat.XAxis.z);
+        SVector3 s_AY(s_Mat.YAxis.x, s_Mat.YAxis.y, s_Mat.YAxis.z);
+        SVector3 s_AZ(s_Mat.ZAxis.x, s_Mat.ZAxis.y, s_Mat.ZAxis.z);
+        s_AX.Normalize();
+        s_AY.Normalize();
+        s_AZ.Normalize();
+
+        const float s_RawX = std::isfinite(s_GlobalSize.x) ? std::fabs(s_GlobalSize.x) : 1.2f;
+        const float s_RawY = std::isfinite(s_GlobalSize.y) ? std::fabs(s_GlobalSize.y) : 0.4f;
+        const float s_RawZ = std::isfinite(s_GlobalSize.z) ? std::fabs(s_GlobalSize.z) : 2.2f;
+
+        // Pad thickness to >= 0.58m so thin door slabs reliably intersect crossing NavMesh portals,
+        // and span vertical height covering both floor portal and door frame.
+        const SVector3 s_Half(
+            std::clamp(s_RawX * 0.55f, 0.58f, 2.2f),
+            std::clamp(s_RawY * 0.55f, 0.58f, 2.2f),
+            std::clamp(s_RawZ * 0.65f, 1.15f, 2.6f)
+        );
+        const SVector3 s_Center = s_Origin + s_AZ * (s_Half.z * 0.35f);
+
+        const float s_Ex = std::fabs(s_AX.x) * s_Half.x + std::fabs(s_AY.x) * s_Half.y + std::fabs(s_AZ.x) * s_Half.z;
+        const float s_Ey = std::fabs(s_AX.y) * s_Half.x + std::fabs(s_AY.y) * s_Half.y + std::fabs(s_AZ.y) * s_Half.z;
+        const float s_Ez = std::fabs(s_AX.z) * s_Half.x + std::fabs(s_AY.z) * s_Half.y + std::fabs(s_AZ.z) * s_Half.z;
+
+        NavBlockedOBB s_Obb{};
+        s_Obb.m_Center = s_Center;
+        s_Obb.m_AxisX = s_AX;
+        s_Obb.m_AxisY = s_AY;
+        s_Obb.m_AxisZ = s_AZ;
+        s_Obb.m_HalfSize = s_Half;
+        s_Obb.m_AabbMin = SVector3(s_Center.x - s_Ex, s_Center.y - s_Ey, s_Center.z - s_Ez);
+        s_Obb.m_AabbMax = SVector3(s_Center.x + s_Ex, s_Center.y + s_Ey, s_Center.z + s_Ez);
+        s_Obb.m_PenaltyMeters = 160.0f;
+        s_Obb.m_IsLockedDoor = true;
+        p_Out.push_back(s_Obb);
+    }
+}
+
+bool StealthHUD::IsCollectibleRemaining(const CollectibleMarkerSnapshot& p_Item) {
+    const bool s_Collected = (p_Item.m_HasUnlockedProbe && p_Item.m_IsUnlocked)
+                             || (p_Item.m_HasInteractedProbe && p_Item.m_HasInteracted);
+    if (s_Collected) {
+        return false;
+    }
+    const bool s_PreDeleted = (p_Item.m_EntityFlags & static_cast<int16_t>(ZEntityImpl::EEntityFlags::ENTITYFLAG_PREDELETED)) != 0;
+    if (s_PreDeleted) {
+        return false;
+    }
+    // Verified collectibles (unlock/interacted probe or catalog ZCollectibleDefinition) stay visible
+    // even while deactivated inside a closed safe or container.
+    if (p_Item.m_HasUnlockedProbe || p_Item.m_HasInteractedProbe || p_Item.m_HasDefinition) {
+        return true;
+    }
+    return p_Item.m_IsActive;
 }
 
 void StealthHUD::UpdateCollectiblePositions() {
@@ -1642,6 +2061,7 @@ void StealthHUD::PollProbesAndEvaluate(double /*p_DeltaSec*/) {
         s_M.m_Category = s_C.m_Category;
         s_M.m_WorldPos = s_C.m_WorldPos;
         s_M.m_HasSpatial = s_C.m_HasSpatial;
+        s_M.m_HasDefinition = (s_C.m_DefinitionKey != 0);
         s_M.m_HasUnlockedProbe = s_C.m_HasUnlockedProbe;
         s_M.m_IsUnlocked = s_C.m_IsUnlocked;
         s_M.m_HasInteractedProbe = s_C.m_HasInteractedProbe;
@@ -1650,9 +2070,7 @@ void StealthHUD::PollProbesAndEvaluate(double /*p_DeltaSec*/) {
         s_M.m_EntityFlags = s_C.m_EntityFlags;
         s_M.m_Distance = (s_HasViewer && s_C.m_HasSpatial) ? Distance3D(s_ViewerPos, s_C.m_WorldPos) : -1.0f;
 
-        // Hide immediately if collected via ZCLIsCollectibleUnlocked, ZInteractionUIProvider_Collectible::m_hasInteracted, or entity deactivation.
-        const bool s_Collected = (s_M.m_HasUnlockedProbe && s_M.m_IsUnlocked) || (s_M.m_HasInteractedProbe && s_M.m_HasInteracted);
-        const bool s_IsRemaining = !s_Collected && ((s_M.m_HasUnlockedProbe || s_M.m_HasInteractedProbe) ? true : s_M.m_IsActive);
+        const bool s_IsRemaining = IsCollectibleRemaining(s_M);
         if (s_M.m_HasSpatial && (!m_RadarHideInactive || s_IsRemaining) && IsCategoryEnabled(s_M.m_Category)) {
             ++s_ActiveInScene;
             if (s_M.m_Distance >= 0.0f && s_M.m_Distance <= m_RadarMaxDistance) {
@@ -1726,8 +2144,7 @@ void StealthHUD::UpdateGuidePath(const std::vector<CollectibleMarkerSnapshot>& p
         if (!s_C.m_HasSpatial || !IsCategoryEnabled(s_C.m_Category)) {
             continue;
         }
-        const bool s_Collected = (s_C.m_HasUnlockedProbe && s_C.m_IsUnlocked) || (s_C.m_HasInteractedProbe && s_C.m_HasInteracted);
-        const bool s_IsRemaining = !s_Collected && ((s_C.m_HasUnlockedProbe || s_C.m_HasInteractedProbe) ? true : s_C.m_IsActive);
+        const bool s_IsRemaining = IsCollectibleRemaining(s_C);
         if (m_RadarHideInactive && !s_IsRemaining) {
             continue;
         }
@@ -1794,8 +2211,15 @@ void StealthHUD::UpdateGuidePath(const std::vector<CollectibleMarkerSnapshot>& p
         return;
     }
 
+    std::vector<NavBlockedOBB> s_LockedDoors;
+    if (m_GuidePathAvoidObstacles) {
+        SnapshotLockedDoors(s_LockedDoors);
+    }
+    s_Snap.m_NavStats.m_TrackedDoors = m_TrackedDoors.size();
+    s_Snap.m_NavStats.m_LockedDoors = s_LockedDoors.size();
+
     NavPathResult s_Path = m_NavPathfinder.ComputePath(
-        SDK()->Globals()->Pathfinder, s_PlayerFeet, s_Target->m_WorldPos, m_GuidePathAvoidObstacles
+        SDK()->Globals()->Pathfinder, s_PlayerFeet, s_Target->m_WorldPos, m_GuidePathAvoidObstacles, s_LockedDoors
     );
     if (!s_Path.m_Valid) {
         m_LiveGuidePath = std::move(s_Snap);
@@ -1804,6 +2228,7 @@ void StealthHUD::UpdateGuidePath(const std::vector<CollectibleMarkerSnapshot>& p
 
     s_Snap.m_Valid = true;
     s_Snap.m_IsPartial = s_Path.m_IsPartial;
+    s_Snap.m_CrossedLockedDoor = s_Path.m_CrossedLockedDoor;
     s_Snap.m_IsPinned = (s_PinnedId != 0);
     s_Snap.m_TargetIndex = s_TargetIdx;
     s_Snap.m_EligibleCount = static_cast<int32_t>(s_Eligible.size());
@@ -1816,6 +2241,7 @@ void StealthHUD::UpdateGuidePath(const std::vector<CollectibleMarkerSnapshot>& p
     s_Snap.m_PlayerPos = s_PlayerFeet;
     s_Snap.m_GoalPos = s_Target->m_WorldPos;
     s_Snap.m_Points = std::move(s_Path.m_Points);
+    s_Snap.m_LockedTailPoints = std::move(s_Path.m_LockedTailPoints);
 
     m_LiveGuidePath = std::move(s_Snap);
 }
@@ -2092,7 +2518,35 @@ void StealthHUD::OnDepthDraw3D(zknt::IDirectXTKRenderer* p_Renderer) {
         const float s_StartFade = std::clamp((s_CumDist[i] - 1.35f) / 1.30f, 0.0f, 1.0f);
         const float s_CamFade = s_HasCam ? std::clamp((s_CamDist - 2.35f) / 1.45f, 0.0f, 1.0f) : 1.0f;
         const float s_EndFade = (s_TotalDist > 3.0f) ? std::clamp((s_TotalDist - s_CumDist[i]) / 0.35f, 0.28f, 1.0f) : 1.0f;
-        s_Fade[i] = s_StartFade * s_CamFade * s_EndFade;
+
+        // Focus local floor & near route so upper/lower floor paths don't visually clutter foreground walls/doors under DLSS.
+        float s_LocalFocus = 1.0f;
+        if (m_GuidePathFocusNearby) {
+            float s_DistFocus = 1.0f;
+            if (s_CumDist[i] > 14.0f) {
+                if (s_CumDist[i] < 26.0f) {
+                    const float t = (s_CumDist[i] - 14.0f) / 12.0f;
+                    s_DistFocus = 1.0f - t * 0.84f;
+                }
+                else if (s_CumDist[i] < 38.0f) {
+                    const float t = (s_CumDist[i] - 26.0f) / 12.0f;
+                    s_DistFocus = 0.16f * (1.0f - t);
+                }
+                else {
+                    s_DistFocus = 0.0f;
+                }
+            }
+
+            const float s_FloorDz = std::fabs(s_Path.m_Points[i].z - s_Path.m_PlayerPos.z);
+            float s_FloorFocus = 1.0f;
+            if (s_FloorDz > 2.4f) {
+                const float t = std::clamp((s_FloorDz - 2.4f) / 1.4f, 0.0f, 1.0f);
+                s_FloorFocus = 1.0f - t * 0.90f;
+            }
+            s_LocalFocus = s_DistFocus * s_FloorFocus;
+        }
+
+        s_Fade[i] = s_StartFade * s_CamFade * s_EndFade * s_LocalFocus;
 
         s_WidthScale[i] = s_HasCam ? std::clamp(0.74f + s_CamDist * 0.013f, 0.74f, 1.60f) : 1.0f;
     }
@@ -2173,7 +2627,7 @@ void StealthHUD::OnDepthDraw3D(zknt::IDirectXTKRenderer* p_Renderer) {
             while (s_NextArrowDist < s_SegEndDist && s_NextArrowDist < s_TotalDist - 0.65f) {
                 const float s_T = (s_NextArrowDist - s_SegStartDist) / s_SegLen;
                 const float s_ArrowFade = s_Fade[i] + (s_Fade[i + 1] - s_Fade[i]) * s_T;
-                if (s_ArrowFade > 0.06f) {
+                if (s_ArrowFade > 0.20f) {
                     const float s_Scale = s_WidthScale[i] + (s_WidthScale[i + 1] - s_WidthScale[i]) * s_T;
                     SVector3 s_Right = s_Side[i] * (1.0f - s_T) + s_Side[i + 1] * s_T;
                     if (!s_Norm3(s_Right, s_Right)) {
@@ -2205,14 +2659,21 @@ void StealthHUD::OnDepthDraw3D(zknt::IDirectXTKRenderer* p_Renderer) {
         }
     }
 
-    // 3) Destination floor ring at walkable endpoint.
+    // 3) Destination floor ring at walkable endpoint (or in front of first locked door).
     const SVector3& s_EndPt = s_Path.m_Points.back();
+    float s_RingFocus = 1.0f;
+    if (m_GuidePathFocusNearby) {
+        const float s_EndDz = std::fabs(s_EndPt.z - s_Path.m_PlayerPos.z);
+        const float s_FloorF = (s_EndDz > 2.6f) ? std::max(0.22f, 1.0f - (s_EndDz - 2.6f) * 0.45f) : 1.0f;
+        const float s_DistF = (s_TotalDist > 22.0f) ? std::max(0.25f, 1.0f - (s_TotalDist - 22.0f) / 28.0f) : 1.0f;
+        s_RingFocus = s_FloorF * s_DistF;
+    }
     const float s_Pulse = 1.0f + 0.12f * std::sin(s_TimeSec * 4.2f);
     const float s_R0 = 0.34f * s_Pulse;
     const float s_R1 = 0.44f * s_Pulse;
-    const SVector4 s_RingCol = s_Path.m_IsPartial
-        ? SVector4(1.0f, 0.76f, 0.22f, 0.75f * s_BaseAlpha)
-        : SVector4(s_Cat.x, s_Cat.y, s_Cat.z, 0.80f * s_BaseAlpha);
+    const SVector4 s_RingCol = (s_Path.m_IsPartial || s_Path.m_CrossedLockedDoor)
+        ? SVector4(1.0f, 0.76f, 0.22f, 0.78f * s_BaseAlpha * s_RingFocus)
+        : SVector4(s_Cat.x, s_Cat.y, s_Cat.z, 0.80f * s_BaseAlpha * s_RingFocus);
 
     constexpr int k_RingSegs = 16;
     constexpr float k_TwoPi = 6.2831853f;
@@ -2251,7 +2712,6 @@ void StealthHUD::OnDraw3D(zknt::IDirectXTKRenderer* p_Renderer) {
 
     // Subtle through-wall X-ray line so you can anticipate turns around corners and staircases.
     if (m_GuidePathThroughWall && s_Path.m_Points.size() >= 2) {
-        const SVector4 s_XrayCol(s_Cat.x, s_Cat.y, s_Cat.z, 0.16f * m_GuidePathOpacity);
         float s_Accum = 0.0f;
         for (size_t i = 0; i + 1 < s_Path.m_Points.size(); ++i) {
             const SVector3& s_A = s_Path.m_Points[i];
@@ -2261,34 +2721,72 @@ void StealthHUD::OnDraw3D(zknt::IDirectXTKRenderer* p_Renderer) {
             if (s_Accum < 2.2f) {
                 continue;
             }
+            float s_Focus = 1.0f;
+            if (m_GuidePathFocusNearby) {
+                if (s_Accum > 28.0f) {
+                    continue;
+                }
+                const float s_MidZ = 0.5f * (s_A.z + s_B.z);
+                const float s_Dz = std::fabs(s_MidZ - s_Path.m_PlayerPos.z);
+                const float s_FloorF = (s_Dz > 2.4f) ? std::max(0.12f, 1.0f - (s_Dz - 2.4f) * 0.55f) : 1.0f;
+                const float s_DistF = (s_Accum > 14.0f) ? std::max(0.0f, 1.0f - (s_Accum - 14.0f) / 14.0f) : 1.0f;
+                s_Focus = s_FloorF * s_DistF;
+            }
+            if (s_Focus <= 0.04f) {
+                continue;
+            }
+            const SVector4 s_XrayCol(s_Cat.x, s_Cat.y, s_Cat.z, 0.16f * m_GuidePathOpacity * s_Focus);
             p_Renderer->DrawLine3D(s_A, s_XrayCol, s_B, s_XrayCol);
         }
     }
 
-    // If the collectible is behind a locked door / window / vent, draw a clear amber dashed jump line to the target.
-    if (s_Path.m_IsPartial) {
-        const SVector3& s_From = s_Path.m_Points.back();
-        const SVector3& s_To = s_Path.m_GoalPos;
-        const float s_Gap = Distance3D(s_From, s_To);
-        if (s_Gap > 0.35f) {
-            constexpr float k_Dash = 0.42f;
-            constexpr float k_Space = 0.32f;
-            const SVector4 s_DashCol(1.0f, 0.78f, 0.26f, 0.72f * m_GuidePathOpacity);
-            for (float d = 0.0f; d < s_Gap; d += (k_Dash + k_Space)) {
-                const float s_T0 = d / s_Gap;
-                const float s_T1 = std::min(1.0f, (d + k_Dash) / s_Gap);
-                const SVector3 s_P0(
-                    s_From.x + (s_To.x - s_From.x) * s_T0,
-                    s_From.y + (s_To.y - s_From.y) * s_T0,
-                    s_From.z + (s_To.z - s_From.z) * s_T0
-                );
-                const SVector3 s_P1(
-                    s_From.x + (s_To.x - s_From.x) * s_T1,
-                    s_From.y + (s_To.y - s_From.y) * s_T1,
-                    s_From.z + (s_To.z - s_From.z) * s_T1
-                );
-                p_Renderer->DrawLine3D(s_P0, s_DashCol, s_P1, s_DashCol);
+    auto s_DrawAmberDashed = [&](const SVector3& p_From, const SVector3& p_To, float p_AlphaScale) {
+        const float s_SegDist = Distance3D(p_From, p_To);
+        if (s_SegDist < 0.20f) {
+            return;
+        }
+        constexpr float k_Dash = 0.42f;
+        constexpr float k_Space = 0.32f;
+        const SVector4 s_DashCol(1.0f, 0.78f, 0.26f, 0.72f * m_GuidePathOpacity * p_AlphaScale);
+        for (float d = 0.0f; d < s_SegDist; d += (k_Dash + k_Space)) {
+            const float s_T0 = d / s_SegDist;
+            const float s_T1 = std::min(1.0f, (d + k_Dash) / s_SegDist);
+            const SVector3 s_P0(
+                p_From.x + (p_To.x - p_From.x) * s_T0,
+                p_From.y + (p_To.y - p_From.y) * s_T0,
+                p_From.z + (p_To.z - p_From.z) * s_T0
+            );
+            const SVector3 s_P1(
+                p_From.x + (p_To.x - p_From.x) * s_T1,
+                p_From.y + (p_To.y - p_From.y) * s_T1,
+                p_From.z + (p_To.z - p_From.z) * s_T1
+            );
+            p_Renderer->DrawLine3D(s_P0, s_DashCol, s_P1, s_DashCol);
+        }
+    };
+
+    // Continuation behind a locked door / blocker rendered as amber dashed segments.
+    if (s_Path.m_CrossedLockedDoor && s_Path.m_LockedTailPoints.size() >= 2) {
+        float s_TailAccum = 0.0f;
+        for (size_t i = 0; i + 1 < s_Path.m_LockedTailPoints.size(); ++i) {
+            const SVector3& s_A = s_Path.m_LockedTailPoints[i];
+            const SVector3& s_B = s_Path.m_LockedTailPoints[i + 1];
+            s_TailAccum += Distance3D(s_A, s_B);
+            if (m_GuidePathFocusNearby && s_TailAccum > 20.0f) {
+                break;
             }
+            const float s_Alpha = m_GuidePathFocusNearby ? std::clamp(1.0f - (s_TailAccum / 22.0f) * 0.7f, 0.22f, 0.85f) : 0.85f;
+            s_DrawAmberDashed(s_A, s_B, s_Alpha);
+        }
+    }
+
+    // If the collectible is unreachable on walkable navmesh (climb / vent / behind glass), draw amber dashed jump line.
+    if (s_Path.m_IsPartial) {
+        const SVector3& s_From = (!s_Path.m_LockedTailPoints.empty()) ? s_Path.m_LockedTailPoints.back() : s_Path.m_Points.back();
+        const float s_Gap = Distance3D(s_From, s_Path.m_GoalPos);
+        if (s_Gap > 0.35f) {
+            const float s_Alpha = (m_GuidePathFocusNearby && s_Gap > 24.0f) ? 0.35f : 0.85f;
+            s_DrawAmberDashed(s_From, s_Path.m_GoalPos, s_Alpha);
         }
     }
 }
@@ -2330,8 +2828,7 @@ void StealthHUD::DrawCollectibleRadar(zknt::IImGuiRenderer* p_Renderer, const St
         if (!s_Item.m_HasSpatial) {
             continue;
         }
-        const bool s_Collected = (s_Item.m_HasUnlockedProbe && s_Item.m_IsUnlocked) || (s_Item.m_HasInteractedProbe && s_Item.m_HasInteracted);
-        const bool s_IsRemaining = !s_Collected && ((s_Item.m_HasUnlockedProbe || s_Item.m_HasInteractedProbe) ? true : s_Item.m_IsActive);
+        const bool s_IsRemaining = IsCollectibleRemaining(s_Item);
         if (m_RadarHideInactive && !s_IsRemaining) {
             continue;
         }
@@ -2615,7 +3112,16 @@ void StealthHUD::DrawStealthOverlay(zknt::IImGuiRenderer* p_Renderer, const Stea
                         std::snprintf(s_IdxTag, sizeof(s_IdxTag), " [%d/%d]", s_Gp.m_TargetIndex, s_Gp.m_EligibleCount);
                     }
                 }
-                if (s_Gp.m_IsPartial) {
+                if (s_Gp.m_CrossedLockedDoor) {
+                    ImGui::TextColored(
+                        ImVec4(1.0f, 0.78f, 0.28f, 0.94f),
+                        "Route%s: %s %.0fm (locked door)",
+                        s_IdxTag,
+                        CategoryTag(s_Gp.m_TargetCategory),
+                        s_Gp.m_WalkDistance
+                    );
+                }
+                else if (s_Gp.m_IsPartial) {
                     ImGui::TextColored(
                         ImVec4(s_Col.x, s_Col.y, s_Col.z, 0.92f),
                         "Route%s: %s %.0fm (%.0fm walk + gap)",
@@ -2738,17 +3244,20 @@ void StealthHUD::DrawSettingsWindow(zknt::IImGuiRenderer* p_Renderer, const Stea
             s_Dirty |= ImGui::Checkbox("Subtle Through-Wall Preview Line", &m_GuidePathThroughWall);
             ImGui::SameLine();
             s_Dirty |= ImGui::Checkbox("Animated Flow Arrows", &m_GuidePathAnimatedArrows);
-            if (ImGui::Checkbox("Avoid Blocked / Locked Dynamic Obstacles", &m_GuidePathAvoidObstacles)) {
+            if (ImGui::Checkbox("Avoid Locked Doors & Dynamic Obstacles", &m_GuidePathAvoidObstacles)) {
                 s_Dirty = true;
                 m_RequestPathRecalc.store(true, std::memory_order_release);
             }
+            ImGui::SameLine();
+            s_Dirty |= ImGui::Checkbox("Focus Local Floor & Fade Far Turns", &m_GuidePathFocusNearby);
             s_Dirty |= ImGui::SliderFloat("Guide Path Opacity", &m_GuidePathOpacity, 0.25f, 1.0f, "%.2f");
 
             const auto& s_Gp = p_Snap.m_GuidePath;
             ImGui::TextDisabled(
-                "NavMesh: %zu tiles, %zu polys (%zu stitched) | Route: %s",
+                "NavMesh: %zu tiles, %zu polys (%zu stitched) | Doors: %zu (%zu locked) | Route: %s",
                 s_Gp.m_NavStats.m_LoadedTiles, s_Gp.m_NavStats.m_NodeCount, s_Gp.m_NavStats.m_StitchedEdges,
-                s_Gp.m_Valid ? (s_Gp.m_IsPartial ? "Partial (nearest reachable)" : "Connected") : "Idle"
+                s_Gp.m_NavStats.m_TrackedDoors, s_Gp.m_NavStats.m_LockedDoors,
+                s_Gp.m_Valid ? (s_Gp.m_CrossedLockedDoor ? "Via Locked Door" : (s_Gp.m_IsPartial ? "Partial" : "Open Route")) : "Idle"
             );
             if (ImGui::Button("Next Target (F9)")) {
                 if (!m_GuidePathEnabled) {
@@ -2806,10 +3315,10 @@ void StealthHUD::DrawSettingsWindow(zknt::IImGuiRenderer* p_Renderer, const Stea
                     }
                     ImGui::TableSetColumnIndex(2);
                     const bool s_ColDone = (s_C.m_HasUnlockedProbe && s_C.m_IsUnlocked) || (s_C.m_HasInteractedProbe && s_C.m_HasInteracted);
-                    const bool s_Rem = !s_ColDone && ((s_C.m_HasUnlockedProbe || s_C.m_HasInteractedProbe) ? true : s_C.m_IsActive);
+                    const bool s_Rem = IsCollectibleRemaining(s_C);
                     ImGui::TextColored(
                         s_Rem ? ImVec4(0.3f, 0.9f, 0.45f, 1.0f) : ImVec4(0.6f, 0.6f, 0.6f, 1.0f),
-                        "%s", (s_C.m_HasUnlockedProbe || s_C.m_HasInteractedProbe) ? (s_ColDone ? "Collected" : "Remaining") : (s_C.m_IsActive ? "Active" : "Inactive")
+                        "%s", (s_C.m_HasUnlockedProbe || s_C.m_HasInteractedProbe || s_C.m_HasDefinition) ? (s_ColDone ? "Collected" : "Remaining") : (s_C.m_IsActive ? "Active" : "Inactive")
                     );
                     ImGui::TableSetColumnIndex(3);
                     if (s_Rem && s_C.m_HasSpatial) {
@@ -3057,6 +3566,7 @@ bool StealthHUD::IsCollectibleInterface(const std::string& p_Ifaces, bool p_Incl
 DEFINE_PLUGIN_DETOUR(StealthHUD, void, OnClearScene, ZEntitySceneContext* /*th*/, bool /*p_FullyUnloadScene*/) {
     CleanupProbes();
     m_TrackedCollectibles.clear();
+    m_TrackedDoors.clear();
     m_NavPathfinder.Clear();
     m_LiveGuidePath = {};
     m_PinnedCollectibleId.store(0, std::memory_order_release);
@@ -3086,6 +3596,7 @@ DEFINE_PLUGIN_DETOUR(
     const std::string s_NewCpName = p_CheckpointEntity ? SafeZStringToStd(p_CheckpointEntity.m_pInterfaceRef->m_name) : "";
     if (!m_InPlayableMission && !m_IsHub) {
         m_TrackedCollectibles.clear();
+        m_TrackedDoors.clear();
         PublishClearedSnapshot();
     }
     if (m_ResetOnCheckpoint || s_NewCpName != m_LastCheckpointName) {

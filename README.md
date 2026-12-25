@@ -31,16 +31,17 @@
   - **Mementos** — Violet
   - **Postcards** — Coral Orange
   - **Legacy Items** — Emerald
+- Scans static bricks, container/safe prefabs, and dynamically spawned entities (`EntityManager->m_DynamicEntities`) with global unlock-probe cross-linking so collectibles inside closed safes/containers are tracked reliably.
 - **Auto-hides immediately upon pickup** (`ZCLIsCollectibleUnlocked` + `ZInteractionUIProvider_Collectible::m_hasInteracted`) and skips already-collected items on your profile.
 - **Zero FPS impact during gameplay**: full-scene entity indexing runs only on checkpoint transitions or new area brick streaming.
 - Displays a live counter directly on the HUD pill (`Collectibles: X nearby / Y loaded`).
 
 ### 3. Optional 3D GPS Guide Path (`F8` Toggle — Default OFF | `F9` Cycle Target)
-- Reads the engine's live **NavPower NavMesh** tiles + dynamic physical obstacles (`ZPFObstacleManager`) to compute real multi-floor walking routes up staircases, across landings, and around locked/blocked doors.
+- Reads the engine's live **NavPower NavMesh** tiles, dynamic physical obstacles (`ZPFObstacleManager`), and live **`ZDoorEntity` lock/disabled states** to compute real multi-floor walking routes up staircases, across landings, and **around locked doors** whenever an open route exists.
 - **Disabled by default** so your screen stays uncluttered unless you want navigation assistance; press **`F8`** anytime to toggle it on or off (persisted in `StealthHUD.ini`).
-- Renders a sleek color-matched holographic 3D trail with animated directional chevrons, exact staircase/floor elevation hugging, and a pulsing floor destination ring.
+- Renders a sleek color-matched holographic 3D trail with animated directional chevrons, exact staircase/floor elevation hugging, **local-floor focus fade** (keeps distant/other-floor turns from cluttering foreground views under DLSS/FSR), and a pulsing floor destination ring.
 - Press **`F9`** to cycle across remaining collectibles on the map (or manually click **`Guide`** on any collectible in the `~` settings menu).
-- Displays live walking distance & index on the HUD pill (e.g. `Route [1/2]: MEMENTO 8m walk`), and automatically falls back to the nearest reachable spot with an amber dashed jump line when an item is behind a locked door, climb, or vent.
+- Displays live walking distance & index on the HUD pill (e.g. `Route [1/2]: MEMENTO 8m walk`), and when every path requires passing a locked door, stops cleanly in front of the locked door with an amber ring, amber dashed preview beyond the door, and `(locked door)` indicator.
 
 ---
 
@@ -61,7 +62,7 @@
 Download the latest release from **[Nexus Mods](https://www.nexusmods.com/007firstlight/mods/276)** or **[GitHub Releases](https://github.com/April142521/007FirstLight-StealthHUD/releases)**:
 
 ### Option A: Standalone Package (Recommended)
-1. Download **`StealthHUD-v1.1.0-Standalone.zip`** (minimal runtime only — **no `Cheats.dll`** bundled).
+1. Download **`StealthHUD-v1.2.0-Standalone.zip`** (minimal runtime only — **no `Cheats.dll`** bundled).
 2. Extract it directly into your game root directory (e.g. `...\steamapps\common\007 First Light\`), confirming these files are placed inside `Retail\`:
    - `Retail\dinput8.dll`
    - `Retail\ZKntSdk.dll`
@@ -71,7 +72,7 @@ Download the latest release from **[Nexus Mods](https://www.nexusmods.com/007fir
 3. Launch the game normally via Steam.
 
 ### Option B: Plugin-Only Package (For existing ZKntSDK users)
-1. Download **`StealthHUD-v1.1.0-PluginOnly.zip`**.
+1. Download **`StealthHUD-v1.2.0-PluginOnly.zip`**.
 2. Copy `Retail\mods\StealthHUD.dll` into `<GameRoot>\Retail\mods\`.
 3. Add `[StealthHUD]` to `<GameRoot>\Retail\mods.ini` (UTF-8 without BOM).
 
@@ -84,7 +85,7 @@ Delete `Retail\dinput8.dll` (and optionally `ZKntSdk.dll`, `ResourceLib_KNT.dll`
 
 | Key | Action |
 | :--- | :--- |
-| **`~`** (Backtick) | Open ZKntSDK top bar → click **`STEALTH & RADAR`** to customize position, scale, opacity, ranges, category filters, cutscene auto-hide, and 3D GPS Guide options |
+| **`~`** (Physical key below `Esc` / left of `1`) | Open ZKntSDK top bar → click **`STEALTH & RADAR`** to customize position, scale, opacity, ranges, category filters, cutscene auto-hide, and 3D GPS Guide options |
 | **`F6`** | Quick-toggle 3D Collectible Radar |
 | **`F7`** | Quick-toggle Stealth Status HUD |
 | **`F8`** | Quick-toggle Optional 3D GPS Guide Path (**default OFF**) |
